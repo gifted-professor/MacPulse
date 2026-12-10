@@ -453,7 +453,7 @@ static const CGFloat kArcLineWidth = 6.5;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
 
-    if (n < 2 || w <= 4 || h <= 4) {
+    if (n < 1 || w <= 4 || h <= 4) {
         _lineLayer.path = NULL;
         _fillMask.path = NULL;
         [CATransaction commit];
@@ -461,10 +461,19 @@ static const CGFloat kArcLineWidth = 6.5;
     }
 
     CGPoint pts[MP_SPARK_MAX_POINTS];
-    for (uint8_t i = 0; i < n; i++) {
-        double norm = mp_clampd((double)_lastValues[i] / _lastCeiling, 0.0, 1.0);
-        pts[i].x = w * (CGFloat)i / (CGFloat)(n - 1);
-        pts[i].y = 1.5 + (CGFloat)norm * (h - 3.0); /* y-up */
+    uint8_t drawN = n;
+    if (n == 1) {
+        double norm = mp_clampd((double)_lastValues[0] / _lastCeiling, 0.0, 1.0);
+        CGFloat y = 1.5 + (CGFloat)norm * (h - 3.0);
+        pts[0] = CGPointMake(0.0, y);
+        pts[1] = CGPointMake(w, y);
+        drawN = 2;
+    } else {
+        for (uint8_t i = 0; i < n; i++) {
+            double norm = mp_clampd((double)_lastValues[i] / _lastCeiling, 0.0, 1.0);
+            pts[i].x = w * (CGFloat)i / (CGFloat)(n - 1);
+            pts[i].y = 1.5 + (CGFloat)norm * (h - 3.0); /* y-up */
+        }
     }
 
     CGMutablePathRef line = CGPathCreateMutable();
@@ -472,13 +481,13 @@ static const CGFloat kArcLineWidth = 6.5;
     CGPathMoveToPoint(line, NULL, pts[0].x, pts[0].y);
     CGPathMoveToPoint(area, NULL, pts[0].x, 0);
     CGPathAddLineToPoint(area, NULL, pts[0].x, pts[0].y);
-    for (uint8_t i = 1; i < n; i++) {
+    for (uint8_t i = 1; i < drawN; i++) {
         CGPoint p = pts[i - 1], c = pts[i];
         CGFloat mx = (p.x + c.x) * 0.5;
         CGPathAddCurveToPoint(line, NULL, mx, p.y, mx, c.y, c.x, c.y);
         CGPathAddCurveToPoint(area, NULL, mx, p.y, mx, c.y, c.x, c.y);
     }
-    CGPathAddLineToPoint(area, NULL, pts[n - 1].x, 0);
+    CGPathAddLineToPoint(area, NULL, pts[drawN - 1].x, 0);
     CGPathCloseSubpath(area);
 
     _lineLayer.path = line;

@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <math.h>
+#include <malloc/malloc.h>
 
 #import "MPSettings.h"
 #import "MPDashboardView.h"
@@ -45,6 +46,15 @@ typedef struct {
 } mp_proc_snapshot_t;
 
 static inline uint64_t mp_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+/* Return free magazine pages to the OS (startup / transient fragmentation).
+ * Runs off the main thread on a background-QoS queue. */
+static void mp_pressure_relief_async(uint64_t delay_ms) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay_ms * NSEC_PER_MSEC)),
+                   dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+        malloc_zone_pressure_relief(NULL, 0);
+    });
+}
 
 /* ------------------------------------------------------------------------ */
 /* IOKit power source                                                        */
@@ -117,6 +127,7 @@ static void mp_power_source_changed(void *context) {
     uint64_t _lastNicNs;
     uint64_t _lastPurgeNs;
     BOOL _purgeInFlight;
+    BOOL _widgetWasVisible;
 
     dispatch_queue_t _procQueue;
     dispatch_source_t _procTimer;
@@ -163,6 +174,29 @@ static void mp_power_source_changed(void *context) {
 
     [_widget showIfEnabled];
     [_widget.dashboardView updateWithEngine:&g_engine animated:NO];
+    _widgetWasVisible = _widget.isActuallyVisible;
+
+    __weak __typeof__(self) weakSelf = self;
+    /* 280 ms warm-up: CPU / network deltas now span a real window. Force the
+     * widget dashboard once even when occluded so the first visible frame
+     * already carries CPU %, sparkline, network rate and health summary. */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(280 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        MPAppDelegate *s = weakSelf; if (!s || !s->_engineReady) return;
+        mp_tick(&g_engine, MP_SAMPLE_FULL);
+        uint64_t t = mp_now_ns();
+        s->_lastVolumeNs = t;
+        s->_lastNicNs = t;
+        [s updateStatusItem];
+        [s->_widget.dashboardView updateWithEngine:&g_engine animated:NO];
+        if ([s popoverVisible]) [s->_popoverView updateWithEngine:&g_engine animated:NO];
+    });
+    /* 400 ms: cold APFS purgeable probe for "/" on a low-priority queue. */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        MPAppDelegate *s = weakSelf; if (!s || !s->_engineReady) return;
+        [s refreshPurgeable:mp_now_ns() initial:YES];
+    });
+    /* 1.5 s: AppKit / CoreServices init + warm-up done -> reclaim fragmentation. */
+    mp_pressure_relief_async(1500);
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
@@ -255,8 +289,11 @@ static void mp_power_source_changed(void *context) {
 }
 
 - (void)widgetVisibilityChanged:(BOOL)visible {
+    BOOL was = _widgetWasVisible;
+    _widgetWasVisible = visible;
     if (visible) [self refreshNowAnimated:NO];
     [self updateProcSampler];
+    if (was && !visible) mp_pressure_relief_async(0); /* transitioned to occluded/hidden */
 }
 
 - (void)toggleDesktopWidget {
@@ -324,12 +361,20 @@ static void mp_power_source_changed(void *context) {
 #pragma mark - Cold APFS purgeable probe
 
 - (void)maybeRefreshPurgeable:(uint64_t)now {
+    [self refreshPurgeable:now initial:NO];
+}
+
+/* initial=YES: launch prime on DISPATCH_QUEUE_PRIORITY_LOW; the result is
+ * applied to the widget dashboard immediately (even if occluded). */
+- (void)refreshPurgeable:(uint64_t)now initial:(BOOL)initial {
     if (_purgeInFlight) return;
-    if (_lastPurgeNs != 0 && now - _lastPurgeNs < MP_PURGE_PERIOD_NS) return;
+    if (!initial && _lastPurgeNs != 0 && now - _lastPurgeNs < MP_PURGE_PERIOD_NS) return;
     _purgeInFlight = YES;
     _lastPurgeNs = now;
     __weak __typeof__(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_queue_t q = initial ? dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0)
+                                 : dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_async(q, ^{
         int64_t purgeable = 0;
         @autoreleasepool {
             NSURL *url = [NSURL fileURLWithPath:@"/" isDirectory:YES];
@@ -343,7 +388,12 @@ static void mp_power_source_changed(void *context) {
         dispatch_async(dispatch_get_main_queue(), ^{
             MPAppDelegate *s = weakSelf; if (!s) return;
             s->_purgeInFlight = NO;
-            if (s->_engineReady) mp_set_volume_purgeable(&g_engine, "/", purgeable);
+            if (!s->_engineReady) return;
+            mp_set_volume_purgeable(&g_engine, "/", purgeable);
+            if (initial) {
+                [s->_widget.dashboardView updateWithEngine:&g_engine animated:NO];
+                if ([s popoverVisible]) [s->_popoverView updateWithEngine:&g_engine animated:NO];
+            }
         });
     });
 }
@@ -406,6 +456,7 @@ static void mp_power_source_changed(void *context) {
         mp_engine_destroy(g_proc_engine);
         free(g_proc_engine);
         g_proc_engine = NULL;
+        malloc_zone_pressure_relief(NULL, 0); /* proc tables just freed */
     });
 }
 
@@ -544,6 +595,8 @@ static void mp_power_source_changed(void *context) {
         if (self->_popover == pop) self->_popover = nil;
     });
     [self updateProcSampler];
+    /* Popover view tree is gone: reclaim once AppKit's close teardown drains. */
+    mp_pressure_relief_async(300);
 }
 
 #pragma mark - Context menu

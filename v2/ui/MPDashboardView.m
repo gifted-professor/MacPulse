@@ -182,33 +182,77 @@ static NSImage *MPRoundedMaskImage(CGFloat radius) {
 /* Lightweight view primitives                                               */
 /* ------------------------------------------------------------------------ */
 
-/* Non-interactive label: never steals clicks (window stays draggable). */
-@interface MPLabel : NSTextField
-@end
-@implementation MPLabel
-- (NSView *)hitTest:(NSPoint)point { return nil; }
+/* Read-only label as a bare CATextLayer: no NSView, no NSTextFieldCell, no
+ * _NSViewLayoutAux / autoresizing constraints, never participates in
+ * hit-testing (window stays draggable). Frames use the host view's flipped
+ * coordinates; setFrame: applies the same 2pt horizontal text inset that
+ * NSTextFieldCell used, so existing layout coordinates keep pixel parity. */
+#define MP_LABEL_INSET 2.0
+
+@interface MPLabel : CATextLayer
+@property (nonatomic, strong) NSFont *mpFont;
+@property (nonatomic, strong) NSColor *mpColor;
+@property (nonatomic, copy) NSString *stringValue;
+/* Measured single-line width of the current string (no inset). */
+- (CGFloat)textWidth;
 @end
 
+@implementation MPLabel
+- (void)setFrame:(CGRect)frame {
+    [super setFrame:CGRectInset(frame, MP_LABEL_INSET, 0)];
+}
+- (void)setMpFont:(NSFont *)f {
+    if (f == _mpFont || [f isEqual:_mpFont]) return;
+    _mpFont = f;
+    self.font = (__bridge CFTypeRef)f;
+    self.fontSize = f.pointSize;
+}
+- (void)setMpColor:(NSColor *)c {
+    if (c == _mpColor || [c isEqual:_mpColor]) return;
+    _mpColor = c;
+    self.foregroundColor = c.CGColor;
+}
+- (void)setStringValue:(NSString *)s {
+    _stringValue = [s copy];
+    self.string = _stringValue;
+}
+- (CGFloat)textWidth {
+    if (!_stringValue.length || !_mpFont) return 0;
+    return ceil([_stringValue sizeWithAttributes:@{ NSFontAttributeName: _mpFont }].width);
+}
+@end
+
+static NSDictionary *MPNoActions(void) {
+    static NSDictionary *d;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNull *n = [NSNull null];
+        d = @{ @"contents": n, @"string": n, @"position": n, @"bounds": n, @"frame": n,
+               @"hidden": n, @"foregroundColor": n, @"font": n, @"fontSize": n, @"opacity": n };
+    });
+    return d;
+}
+
+static CGFloat MPLineHeight(NSFont *f) {
+    return ceil(f.ascender - f.descender + f.leading);
+}
+
 static MPLabel *MPMakeLabel(NSFont *font, NSColor *color, NSTextAlignment align) {
-    MPLabel *l = [[MPLabel alloc] initWithFrame:NSZeroRect];
-    l.bezeled = NO;
-    l.bordered = NO;
-    l.drawsBackground = NO;
-    l.editable = NO;
-    l.selectable = NO;
-    l.font = font;
-    l.textColor = color;
-    l.alignment = align;
-    l.lineBreakMode = NSLineBreakByTruncatingTail;
-    l.maximumNumberOfLines = 1;
-    l.cell.usesSingleLineMode = YES;
-    l.cell.truncatesLastVisibleLine = YES;
+    MPLabel *l = [MPLabel layer];
+    l.actions = MPNoActions();
+    l.contentsScale = 2.0;
+    l.wrapped = NO;
+    l.truncationMode = kCATruncationEnd;
+    l.alignmentMode = align == NSTextAlignmentRight ? kCAAlignmentRight
+                    : (align == NSTextAlignmentCenter ? kCAAlignmentCenter : kCAAlignmentLeft);
+    l.mpFont = font;
+    l.mpColor = color;
     l.stringValue = @"";
     return l;
 }
 
 /* strcmp dirty check: NSString only allocated when the text changed. */
-static BOOL MPSetText(NSTextField *f, char *cache, const char *s) {
+static BOOL MPSetText(MPLabel *f, char *cache, const char *s) {
     if (strcmp(cache, s) == 0) return NO;
     strlcpy(cache, s, MP_CSTR);
     f.stringValue = [NSString stringWithUTF8String:cache] ?: @"";
@@ -233,6 +277,13 @@ static MPIconView *MPMakeIcon(NSString *name, CGFloat pt, NSFontWeight w, NSColo
 @interface MPPassView : NSView
 @end
 @implementation MPPassView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+    }
+    return self;
+}
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point {
     NSView *v = [super hitTest:point];
@@ -252,6 +303,7 @@ static MPIconView *MPMakeIcon(NSString *name, CGFloat pt, NSFontWeight w, NSColo
 @property (nonatomic, assign) CGFloat borderWidth;
 @property (nonatomic, assign) CGFloat selectedBorderWidth;
 @property (nonatomic, copy, nullable) void (^onClick)(void);
+@property (nonatomic, strong, nullable) MPLabel *textLabel;   /* chip / text-button caption */
 - (instancetype)initWithRadius:(CGFloat)radius;
 - (void)refreshStyle;
 @end
@@ -264,6 +316,7 @@ static MPIconView *MPMakeIcon(NSString *name, CGFloat pt, NSFontWeight w, NSColo
 - (instancetype)initWithRadius:(CGFloat)radius {
     if ((self = [super initWithFrame:NSZeroRect])) {
         self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         self.layer.cornerRadius = radius;
         self.layer.cornerCurve = kCACornerCurveContinuous;
         _fillColor = [NSColor clearColor];
@@ -470,6 +523,7 @@ typedef struct {
         _themedCards = [NSMutableArray arrayWithCapacity:10];
 
         self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         self.layer.cornerRadius = _cornerRadius;
         self.layer.cornerCurve = kCACornerCurveContinuous;
@@ -589,15 +643,15 @@ typedef struct {
 
     _title = MPMakeLabel(MPFont(13.5, NSFontWeightSemibold), [NSColor whiteColor], NSTextAlignmentLeft);
     _subtitle = MPMakeLabel(MPFont(10.5, NSFontWeightRegular), MPWhite(0.58), NSTextAlignmentLeft);
-    [_header addSubview:_title];
-    [_header addSubview:_subtitle];
+    [_header.layer addSublayer:_title];
+    [_header.layer addSublayer:_subtitle];
 
     _modePill = [[MPPassView alloc] initWithFrame:NSZeroRect];
     _modePill.wantsLayer = YES;
     _modePill.layer.backgroundColor = MPWhite(0.09).CGColor;
-    _modePill.layer.cornerRadius = 7;
+    _modePill.layer.cornerRadius = 8;
     _modePillLabel = MPMakeLabel(MPFont(9, NSFontWeightSemibold), MPWhite(0.65), NSTextAlignmentCenter);
-    [_modePill addSubview:_modePillLabel];
+    [_modePill.layer addSublayer:_modePillLabel];
     _modePill.hidden = (_hostMode != MPDashboardHostModeDesktopWidget);
     [_header addSubview:_modePill];
 
@@ -656,16 +710,24 @@ typedef struct {
     CGFloat titleX = 34;
     CGFloat maxRight = buttonsLeft - 6;
 
+    /* Mode pill: measured text + 12pt horizontal padding, never below 34x16. */
     CGFloat pillW = 0;
     if (!_modePill.hidden) {
-        CGFloat tw = ceil(_modePillLabel.intrinsicContentSize.width);
-        pillW = tw + 6;
-        _modePillLabel.frame = NSMakeRect(3, 1, tw, 12);
+        pillW = MAX(34.0, _modePillLabel.textWidth + 12.0);
+        CGFloat lh = MPLineHeight(_modePillLabel.mpFont);
+        /* Centered label; frame is widened by the label inset on both sides. */
+        _modePillLabel.frame = NSMakeRect(0, floor((16.0 - lh) / 2.0), pillW, lh);
     }
+    /* Title: measured text width + 4pt padding, capped before the pill/buttons. */
+    CGFloat titleTextW = _title.textWidth;
     CGFloat titleMax = maxRight - titleX - (pillW > 0 ? pillW + 6 : 0);
-    CGFloat titleW = MIN(ceil(_title.intrinsicContentSize.width) + 2, MAX(40, titleMax));
+    CGFloat titleW = MIN(titleTextW + 4 + 2 * MP_LABEL_INSET, MAX(40, titleMax));
     _title.frame = NSMakeRect(titleX, 4, titleW, 18);
-    if (pillW > 0) _modePill.frame = NSMakeRect(titleX + titleW + 6, 6.5, pillW, 14);
+    if (pillW > 0) {
+        CGFloat textRight = titleX + MIN(titleTextW + MP_LABEL_INSET, titleW);
+        CGFloat titleMid = 4 + MPLineHeight(_title.mpFont) / 2.0;
+        _modePill.frame = NSMakeRect(ceil(textRight + 6), round(titleMid - 8.0), pillW, 16);
+    }
     _subtitle.frame = NSMakeRect(titleX, 23, maxRight - titleX, 15);
 }
 
@@ -689,7 +751,7 @@ typedef struct {
 
 static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
     l.frame = f;
-    [parent addSubview:l];
+    [parent.layer addSublayer:l];
     return l;
 }
 
@@ -715,7 +777,7 @@ static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
     cpuIcon.frame = NSMakeRect(12, 13, 13, 13);
     [_cpuCard addSubview:cpuIcon];
     MPLabel *cpuT = MPAdd(_cpuCard, MPMakeLabel(MPFont(11.5, NSFontWeightSemibold), MPWhite(0.88), NSTextAlignmentLeft),
-                          NSMakeRect(28, 12, 30, 16));
+                          NSMakeRect(28, 12, 32, 16));
     cpuT.stringValue = @"CPU";
     _cpuCores = MPAdd(_cpuCard, MPMakeLabel(MPFont(9.5, NSFontWeightMedium), MPWhite(0.45), NSTextAlignmentLeft),
                       NSMakeRect(58, 14, 50, 13));
@@ -730,7 +792,7 @@ static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
                                        bottomFillColor:[cpuA colorWithAlphaComponent:0.02]];
     [_cpuCard addSubview:_cpuSpark];
     MPLabel *loadT = MPAdd(_cpuCard, MPMakeLabel(MPFont(9.5, NSFontWeightRegular), MPWhite(0.48), NSTextAlignmentLeft),
-                           NSMakeRect(76, 77, 24, 13));
+                           NSMakeRect(76, 77, 28, 13));
     loadT.stringValue = @"负载";
     _cpuLoad = MPAdd(_cpuCard, MPMakeLabel(MPRounded(10.5, NSFontWeightSemibold), MPWhite(0.9), NSTextAlignmentLeft),
                      NSMakeRect(100, 76, 48, 15));
@@ -841,8 +903,8 @@ static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
     [_netCard addSubview:_netUpIcon];
     _netRx = MPMakeLabel(MPRounded(11, NSFontWeightSemibold), [NSColor whiteColor], NSTextAlignmentLeft);
     _netTx = MPMakeLabel(MPRounded(10.5, NSFontWeightMedium), MPWhite(0.74), NSTextAlignmentLeft);
-    [_netCard addSubview:_netRx];
-    [_netCard addSubview:_netTx];
+    [_netCard.layer addSublayer:_netRx];
+    [_netCard.layer addSublayer:_netTx];
     _netSpark = [[MPSparklineView alloc] initWithFrame:NSMakeRect(0, 11, 58, 26)
                                              lineColor:green
                                           topFillColor:[green colorWithAlphaComponent:0.30]
@@ -856,8 +918,8 @@ static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
     [_sysCard addSubview:_sysIcon];
     _sysValue = MPMakeLabel(MPRounded(11.5, NSFontWeightBold), [NSColor whiteColor], NSTextAlignmentLeft);
     _sysSub = MPMakeLabel(MPMono(9.5, NSFontWeightRegular), MPWhite(0.54), NSTextAlignmentLeft);
-    [_sysCard addSubview:_sysValue];
-    [_sysCard addSubview:_sysSub];
+    [_sysCard.layer addSublayer:_sysValue];
+    [_sysCard.layer addSublayer:_sysSub];
     [_content addSubview:_sysCard];
 
     [self applyThemeToCards];
@@ -960,11 +1022,14 @@ static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
 }
 
 - (void)layoutCompactNet {
-    CGFloat txW = ceil(_cTx.intrinsicContentSize.width) + 2;
-    CGFloat rxW = ceil(_cRx.intrinsicContentSize.width) + 2;
+    CGFloat txW = _cTx.textWidth + 2 * MP_LABEL_INSET + 2;
+    CGFloat rxW = _cRx.textWidth + 2 * MP_LABEL_INSET + 2;
     CGFloat right = MP_INNER - 10;
     _cTx.frame = NSMakeRect(right - txW, 8, txW, 14);
-    _cRx.frame = NSMakeRect(right - txW - 8 - rxW, 8, rxW, 14);
+    CGFloat rxX = right - txW - 8 - rxW;
+    _cRx.frame = NSMakeRect(rxX, 8, rxW, 14);
+    /* Disk text never runs under the network rates. */
+    _cDisk.frame = NSMakeRect(27, 7.5, MAX(60, rxX - 4 - 27), 15);
 }
 
 #pragma mark - Drawers
@@ -973,12 +1038,12 @@ static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
     for (int i = 0; i < MP_TOP_PROCS; i++) {
         CGFloat y = y0 + i * 20;
         MPLabel *n = MPMakeLabel(MPFont(11, NSFontWeightMedium), MPWhite(0.88), NSTextAlignmentLeft);
-        n.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        n.truncationMode = kCATruncationMiddle;
         n.frame = NSMakeRect(11, y, MP_INNER - 22 - vw - 8, 15);
         MPLabel *v = MPMakeLabel(MPRounded(10.5, NSFontWeightSemibold), vc, NSTextAlignmentRight);
         v.frame = NSMakeRect(MP_INNER - 11 - vw, y, vw, 15);
-        [card addSubview:n];
-        [card addSubview:v];
+        [card.layer addSublayer:n];
+        [card.layer addSublayer:v];
         rows[i].name = n;
         rows[i].value = v;
     }
@@ -1011,7 +1076,7 @@ static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
     [link addSubview:li];
     MPLabel *ll = MPAdd(link, MPMakeLabel(MPFont(10, NSFontWeightMedium), lc, NSTextAlignmentLeft), NSMakeRect(19, 1.5, 84, 14));
     ll.stringValue = @"打开活动监视器";
-    CGFloat lw = 19 + ceil(ll.intrinsicContentSize.width) + 6;
+    CGFloat lw = 19 + ll.textWidth + 2 + 2 * MP_LABEL_INSET + 6;
     ll.frame = NSMakeRect(19, 1.5, lw - 25, 14);
     link.frame = NSMakeRect(MP_INNER - 8 - lw, 134, lw, 17);
     [_cpuDrawer addSubview:link];
@@ -1075,8 +1140,8 @@ static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
     CGFloat w = ceil([title sizeWithAttributes:attrs].width) + 14;
     c.frame = NSMakeRect(0, 0, w, 20);
     l.frame = NSMakeRect(0, 3, w, 13);
-    l.tag = 1;
-    [c addSubview:l];
+    [c.layer addSublayer:l];
+    c.textLabel = l;
     c.onClick = action;
     [c refreshStyle];
     return c;
@@ -1086,9 +1151,9 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     if (c.selected == sel && c.layer.backgroundColor) return;
     c.selected = sel;
     [c refreshStyle];
-    MPLabel *l = (MPLabel *)c.subviews.firstObject;
-    l.font = MPFont(9.5, sel ? NSFontWeightSemibold : NSFontWeightMedium);
-    l.textColor = sel ? [NSColor whiteColor] : MPWhite(0.60);
+    MPLabel *l = c.textLabel;
+    l.mpFont = MPFont(9.5, sel ? NSFontWeightSemibold : NSFontWeightMedium);
+    l.mpColor = sel ? [NSColor whiteColor] : MPWhite(0.60);
 }
 
 - (void)addSettingRow:(NSString *)title chips:(NSArray<MPGlassCard *> *)chips y:(CGFloat)y {
@@ -1114,11 +1179,12 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     b.borderWidth = 0;
     MPLabel *l = MPMakeLabel(MPFont(10.5, bold ? NSFontWeightSemibold : NSFontWeightMedium), color, NSTextAlignmentCenter);
     l.stringValue = title;
-    NSDictionary *attrs = @{ NSFontAttributeName: l.font };
+    NSDictionary *attrs = @{ NSFontAttributeName: l.mpFont };
     CGFloat w = MAX(ceil([@"显示组件" sizeWithAttributes:attrs].width), ceil([title sizeWithAttributes:attrs].width)) + 20;
     b.frame = NSMakeRect(0, 0, w, 24);
     l.frame = NSMakeRect(0, 4.5, w, 14);
-    [b addSubview:l];
+    [b.layer addSublayer:l];
+    b.textLabel = l;
     b.onClick = action;
     [b refreshStyle];
     if (outLabel) *outLabel = l;
@@ -1206,7 +1272,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     } label:NULL];
     CGFloat qw = 52;
     quit.frame = NSMakeRect(MP_INNER - 11 - qw, 196, qw, 24);
-    ((NSView *)quit.subviews.firstObject).frame = NSMakeRect(0, 4.5, qw, 14);
+    quit.textLabel.frame = NSMakeRect(0, 4.5, qw, 14);
     [_setDrawer addSubview:quit];
 
     [_content addSubview:_setDrawer];
@@ -1393,6 +1459,18 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
 
 #pragma mark - Telemetry
 
+/* Pressure pill: dot(6) + 4pt + measured text + 12pt, at least 68pt, and it
+ * may grow up to the card's right padding (160 - 76 - 8 = 76pt). */
+- (void)layoutPressurePill {
+    CGFloat tw = _pressLabel.textWidth;
+    CGFloat textX = 6 + 6 + 4;                       /* dot x + dot w + gap */
+    CGFloat w = MIN(MAX(68.0, textX + tw + 12.0), MP_CARD_W - 76 - 8);
+    CGFloat lh = MPLineHeight(_pressLabel.mpFont);
+    _pressLabel.frame = NSMakeRect(textX - MP_LABEL_INSET, floor((16.0 - lh) / 2.0),
+                                   w - textX + MP_LABEL_INSET, lh);
+    _pressPill.frame = NSMakeRect(76, 70, w, 16);
+}
+
 static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t count) {
     float m = 0;
     for (uint8_t i = 0; i < count; i++) {
@@ -1507,12 +1585,10 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
         _pressPill.layer.backgroundColor = [pc colorWithAlphaComponent:0.14].CGColor;
         _pressDot.backgroundColor = pc.CGColor;
         [CATransaction commit];
-        _pressLabel.textColor = pc;
-        if (_memHeadroom) _memHeadroom.textColor = pc;
+        _pressLabel.mpColor = pc;
+        if (_memHeadroom) _memHeadroom.mpColor = pc;
         MPSetText(_pressLabel, c_press, MPPressureLabel(e->mem.pressure));
-        CGFloat tw = ceil(_pressLabel.intrinsicContentSize.width) + 1;
-        _pressLabel.frame = NSMakeRect(15, 1.5, tw, 13);
-        _pressPill.frame = NSMakeRect(76, 70, MIN(15 + tw + 6, 76), 16);
+        [self layoutPressurePill];
     }
     mp_fmt_mem_gb(e->mem.compressed_bytes, true, a, sizeof a);
     snprintf(buf, sizeof buf, "压缩 %s", a);
@@ -1528,7 +1604,7 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
     } else if (_expandedSection == MPExpandSectionMemory && _memDrawer) {
         snprintf(buf, sizeof buf, "剩余余量 %d%%", (int)e->mem.headroom_pct);
         MPSetText(_memHeadroom, c_memHeadroom, buf);
-        _memHeadroom.textColor = MPPressureColor(e->mem.pressure);
+        _memHeadroom.mpColor = MPPressureColor(e->mem.pressure);
         [_memBreakdown updateWithMemory:&e->mem];
         static const char *names[4] = { "应用", "联动", "压缩", "缓存" };
         const uint64_t vals[4] = { e->mem.app_bytes, e->mem.wired_bytes, e->mem.compressed_bytes, e->mem.cached_bytes };
@@ -1553,7 +1629,7 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
             NSColor *s0, *s1;
             MPDiskColors(root->status, &s0, &s1);
             [_volBar[0] setStartColor:s0 endColor:s1];
-            _volAvail[0].textColor = root->status == MP_HEALTH_GOOD ? [NSColor whiteColor] : MPHealthColor(root->status);
+            _volAvail[0].mpColor = root->status == MP_HEALTH_GOOD ? [NSColor whiteColor] : MPHealthColor(root->status);
         }
         [_volBar[0] updateFraction:root->used_pct / 100.0 animated:animated];
         int64_t used = root->total_bytes - root->available_bytes;
@@ -1563,12 +1639,20 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
         snprintf(buf, sizeof buf, "已用 %s / %s (%d%%)", a, b, (int)lroundf(root->used_pct));
         MPSetText(_volUsed, c_volUsed, buf);
         BOOL showPurge = root->purgeable_bytes >= 1000000000LL;
+        BOOL purgeLayout = (_volPurge.hidden == showPurge);
         if (showPurge) {
             mp_fmt_disk_bytes(root->purgeable_bytes, a, sizeof a);
             snprintf(buf, sizeof buf, "+%s 可释放", a);
-            MPSetText(_volPurge, c_volPurge, buf);
+            purgeLayout |= MPSetText(_volPurge, c_volPurge, buf);
         }
         if (_volPurge.hidden == showPurge) _volPurge.hidden = !showPurge;
+        if (purgeLayout) {
+            /* Used-line and purge badge share the row: size both from measured text. */
+            const CGFloat rowW = MP_INNER - 22;
+            CGFloat pw = showPurge ? _volPurge.textWidth + 2 + 2 * MP_LABEL_INSET : 0;
+            if (showPurge) _volPurge.frame = NSMakeRect(rowW - pw, 32.5, pw, 12);
+            _volUsed.frame = NSMakeRect(0, 32, rowW - (showPurge ? pw + 6 : 0), 13);
+        }
     }
     for (int i = 0; i < nExtra; i++) {
         const mp_volume_t *v = extras[i];
@@ -1588,7 +1672,7 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
             NSColor *s0, *s1;
             MPDiskColors(v->status, &s0, &s1);
             [_volBar[r] setStartColor:s0 endColor:s1];
-            _volAvail[r].textColor = v->status == MP_HEALTH_GOOD ? MPWhite(0.75) : MPHealthColor(v->status);
+            _volAvail[r].mpColor = v->status == MP_HEALTH_GOOD ? MPWhite(0.75) : MPHealthColor(v->status);
         }
         [_volBar[r] updateFraction:v->used_pct / 100.0 animated:animated];
     }
@@ -1613,7 +1697,7 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
             _sysIconKey = key;
             _sysIcon.image = MPSymbol(e->battery.charging ? @"battery.100.bolt" : @"battery.75", 10.5, NSFontWeightRegular);
             _sysIcon.contentTintColor = low ? MPRGB(0.99, 0.36, 0.42, 1) : MPRGB(0.22, 0.87, 0.57, 1);
-            _sysValue.font = MPRounded(11.5, NSFontWeightBold);
+            _sysValue.mpFont = MPRounded(11.5, NSFontWeightBold);
         }
         snprintf(buf, sizeof buf, "%d%%", (int)e->battery.percent);
         MPSetText(_sysValue, c_sysValue, buf);
@@ -1624,7 +1708,7 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
             _sysIconKey = key;
             _sysIcon.image = MPSymbol(@"thermometer.medium", 10.5, NSFontWeightRegular);
             _sysIcon.contentTintColor = MPThermalColor(e->thermal);
-            _sysValue.font = MPFont(11, NSFontWeightSemibold);
+            _sysValue.mpFont = MPFont(11, NSFontWeightSemibold);
         }
         MPSetText(_sysValue, c_sysValue, MPThermalLabel(e->thermal));
         mp_fmt_uptime(e->uptime_sec, a, sizeof a);
@@ -1664,7 +1748,7 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
             int hot = p->cpu_pct >= 50.0f ? 1 : 0;
             if (hot != _cpuRowHot[i]) {
                 _cpuRowHot[i] = hot;
-                _cpuRows[i].value.textColor = hot ? MPRGB(1.0, 0.42, 0.56, 1) : MPWhite(0.75);
+                _cpuRows[i].value.mpColor = hot ? MPRGB(1.0, 0.42, 0.56, 1) : MPWhite(0.75);
             }
         }
     }
