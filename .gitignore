@@ -1,0 +1,8 @@
+.DS_Store
+build/
+archive/
+benchmarks/bench_v1
+benchmarks/bench_v2
+benchmarks/bench_compare
+*.o
+*.dSYM/
