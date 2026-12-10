@@ -32,3 +32,19 @@
 - Archived v1 app bundle safely to `archive/MacPulse-v1.app`.
 - Initialized git repository at commit `499bc40`.
 - Registered `claude_local` project `MacPulse-v2-Perf`.
+
+## 2026-12-09 23:38–23:48 CST — Phase 3 & 4: WP1 Pure C11 Telemetry Core Completed & Verified
+
+Executed by local Claude Code (`opus`, `effort: high`) and independently verified via `./benchmarks/bench_v2`:
+- **Compiler**: `clang -O3 -std=c11 -Wall -Wextra -Werror` — **0 warnings, 0 errors**.
+- **Correctness**: `RESULT: PASS (0 failed checks)` across kernel cross-checks (`hw.memsize`, `hw.logicalcpu`, `getloadavg`, `CLOCK_MONOTONIC`, `statfs`, `libproc` Top-5, UTF-8-safe C formatters, ring buffer).
+- **Heap Allocation Proof (`malloc_zone_statistics` with 64B canary)**:
+  - `1,000 × steady tick`: **+0 blocks, +0 bytes**
+  - `1,000 × full tick (+volumes)`: **+0 blocks, +0 bytes**
+  - `10 × cold mount/NIC/proc rescans`: **+0 blocks, +0 bytes**
+- **Measured Speedup vs v1 Baseline**:
+  - **Volumes (4 APFS drives)**: `16,448.02 µs` → **`2.55 µs`** (**6,461× faster**)
+  - **Full Tick (+Volumes)**: `16,505.56 µs` → **`5.91 µs`** (`p99 = 6.50 µs`) (**2,792× faster**)
+  - **Network**: `33.46 µs` → **`1.19 µs`** (**28.1× faster**, true 64-bit counters)
+  - **Steady Tick**: `57.54 µs` → **`3.39 µs`** (**17.0× faster**)
+  - **Top Processes**: `107,241.64 µs` → **`1,361.8 µs`** (**78.7× faster**, zero `/bin/ps` forks)
