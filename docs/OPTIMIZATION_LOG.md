@@ -48,3 +48,23 @@ Executed by local Claude Code (`opus`, `effort: high`) and independently verifie
   - **Network**: `33.46 µs` → **`1.19 µs`** (**28.1× faster**, true 64-bit counters)
   - **Steady Tick**: `57.54 µs` → **`3.39 µs`** (**17.0× faster**)
   - **Top Processes**: `107,241.64 µs` → **`1,361.8 µs`** (**78.7× faster**, zero `/bin/ps` forks)
+
+## 2026-12-09 23:54–00:18 CST — Phase 5, 6 & 7: WP2/WP3 Pure ObjC UI Rewrite, Pass 2 Tuning & 180s Soak Audit
+
+### WP2 (Parallel Claude Code Workers 2A & 2B)
+- Rewrote entire UI in Pure Objective-C (ARC) + AppKit + GPU CoreAnimation (`v2/ui/MPSettings.m`, `MPGauges.m`, `MPWidgetController.m`, `MPDashboardView.m`, `main.m`) with zero-deletion build script `v2/scripts/build_v2.sh`.
+- Verified `otool -L`: **0 Swift, 0 SwiftUI, 0 AttributeGraph, 0 Combine, 0 Metal** dependencies!
+- Binary size dropped **6×**: `1.24 MB` → **`207 KB`** (Pass 2: **`224 KB`**).
+- Pass 1 live profile (`PID 56675`): Peak Footprint plunged **`227.5 MB` → `24.5 MB` (9.3×)**, Steady Footprint **`56.7 MB` → `24.0 MB`**, `CoreAnimation` dirty **`5.12 MB` → `1.10 MB` (4.6×)**, Graphics/IOSurface dirty **`5.84 MB` → `80 KB` (73×)**, 3s live CPU sample **0 active frames**, **0 leaks**.
+- Measured empty macOS 27.2 AppKit + `NSVisualEffectView` + `NSStatusItem` OS floor: **`15.0 MB` Physical Footprint (`72.7 MB` RSS)**.
+
+### WP3 (Pass 2 Visual Perfection & Deep Memory Crush)
+- Converted all read-only labels in `MPDashboardView.m` from `NSTextField` to `CATextLayer` (`NSTextFieldCell` reduced to `1`, `NSAutoresizingMaskLayoutConstraint` dropped `618 → 362`, `_NSViewLayoutAux` dropped `178 → 114`).
+- Added `NSViewLayerContentsRedrawNever` on container views and `malloc_zone_pressure_relief(NULL, 0)` on post-init, popover-close, proc-teardown, and occlusion-sleep.
+- Fixed Chinese title/pill dynamic sizing (`主盘空间偏紧`, `置顶`, `压力正常`, `+10.1 GB 可释放`), added 280ms post-launch warm-up + 400ms cold APFS purgeable prime + Frame-1 sparkline rendering.
+- Visually inspected all 6 UI states (`full`, `compact`, `cpu drawer`, `memory drawer`, `settings drawer`, `popover`) via screenshots — **0 clipped labels, seamless arc gradients**.
+
+### 180-Second Continuous Soak Test (`benchmarks/soak_v2_final_20261210_001531.csv`)
+- **Physical Footprint**: flat **`23.00 MB`** from `t=0s` to `t=179s` (**`+0.00 MB` drift!**).
+- **Peak Physical Footprint**: capped at **`23.70 MB`** (vs v1 **`227.50 MB`**).
+- **Memory Leaks**: **`0 leaks`** across all 12 periodic `leaks` sweeps.
