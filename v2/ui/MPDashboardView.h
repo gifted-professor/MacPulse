@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import "MPSettings.h"
+#import "MPQuotaMonitor.h"
 #include "../core/mp_core.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -29,6 +30,8 @@ extern const CGFloat MPDashboardWidgetWidth;
 @property (nonatomic, copy, nullable) void (^onResetPosition)(void);
 @property (nonatomic, copy, nullable) void (^onToggleDesktopWidget)(void);
 @property (nonatomic, copy, nullable) void (^onQuit)(void);
+/* v2.1: AI quota card refresh button. */
+@property (nonatomic, copy, nullable) void (^onRefreshAIQuota)(void);
 
 - (instancetype)initWithHostMode:(MPDashboardHostMode)hostMode settings:(MPSettings *)settings;
 
@@ -40,6 +43,10 @@ extern const CGFloat MPDashboardWidgetWidth;
                      cpuCount:(uint32_t)cpuCount
                        topMem:(const mp_proc_t *)topMem
                      memCount:(uint32_t)memCount;
+
+/* v2.1: copies the Claude / Codex quota snapshot and refreshes the AI 额度
+ * card / compact strip (C-string strcmp dirty checks, zero truncation). */
+- (void)updateAIQuota:(const mp_ai_quota_t *)quota animated:(BOOL)animated;
 
 /* Reapplies theme, placement badge, compact mode, or settings chip highlight. */
 - (void)applySettingsAnimated:(BOOL)animated;

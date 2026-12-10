@@ -1,5 +1,5 @@
 #!/bin/bash
-# MacPulse v2 build script — pure C11 core + Objective-C AppKit UI.
+# MacPulse v2.1 build script — pure C11 core + Objective-C AppKit UI.
 # SAFETY: this script never deletes anything — no deletion commands of any kind.
 #         Outputs are created with mkdir -p and overwritten in place.
 #
@@ -82,9 +82,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>2.1.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

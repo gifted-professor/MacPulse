@@ -32,6 +32,8 @@ extern NSNotificationName const MPSettingsDidChangeNotification;
 @property (nonatomic, assign) MPMenuBarStyle menuBarStyle;
 @property (nonatomic, assign) MPGlassTheme glassTheme;
 @property (nonatomic, assign) BOOL launchAtLogin;
+/* v2.1: show the live Claude / Codex quota card (UserDefaults "showAIQuota", default YES). */
+@property (nonatomic, assign) BOOL showAIQuota;
 
 - (BOOL)hasSavedPosition;
 - (CGFloat)savedPosX;

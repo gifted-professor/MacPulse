@@ -12,6 +12,7 @@ static NSString *const kKeyGlassTheme      = @"glassTheme";
 static NSString *const kKeyWidgetPosX      = @"widgetPosX";
 static NSString *const kKeyWidgetPosTopY   = @"widgetPosTopY";
 static NSString *const kKeyLaunchAtLogin   = @"launchAtLogin"; /* notification payload only */
+static NSString *const kKeyShowAIQuota     = @"showAIQuota";   /* v2.1 */
 
 /* ---- LaunchAgent (same label / path / payload as v1 LaunchAtLoginManager) ---- */
 static NSString *const kLaunchAgentLabel = @"com.giftedprofessor.macpulse";
@@ -61,6 +62,7 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
 @synthesize refreshInterval = _refreshInterval;
 @synthesize menuBarStyle = _menuBarStyle;
 @synthesize glassTheme = _glassTheme;
+@synthesize showAIQuota = _showAIQuota;
 
 + (instancetype)shared {
     static MPSettings *instance;
@@ -92,6 +94,12 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
 
         NSString *themeRaw = [_defaults stringForKey:kKeyGlassTheme];
         _glassTheme = themeRaw ? MPThemeFromRaw(themeRaw) : MPGlassThemeMidnight;
+
+        if ([_defaults objectForKey:kKeyShowAIQuota] == nil) {
+            _showAIQuota = YES;
+        } else {
+            _showAIQuota = [_defaults boolForKey:kKeyShowAIQuota];
+        }
     }
     return self;
 }
@@ -151,6 +159,14 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
     _glassTheme = glassTheme;
     [_defaults setObject:MPThemeRaw(glassTheme) forKey:kKeyGlassTheme];
     [self postChangeForKey:kKeyGlassTheme];
+}
+
+- (void)setShowAIQuota:(BOOL)showAIQuota {
+    showAIQuota = showAIQuota ? YES : NO;
+    if (_showAIQuota == showAIQuota) return;
+    _showAIQuota = showAIQuota;
+    [_defaults setBool:showAIQuota forKey:kKeyShowAIQuota];
+    [self postChangeForKey:kKeyShowAIQuota];
 }
 
 #pragma mark - Launch at login (LaunchAgent plist, v1-compatible)

@@ -11,6 +11,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 
 const CGFloat MPDashboardWidgetWidth = 356.0;
 
@@ -27,7 +28,9 @@ const CGFloat MPDashboardWidgetWidth = 356.0;
 #define MP_FOOTER_H     48.0
 #define MP_CPU_DRAWER_H 161.0
 #define MP_MEM_DRAWER_H 184.0
-#define MP_SET_DRAWER_H 231.0
+#define MP_SET_DRAWER_H 259.0
+#define MP_AI_CARD_H    145.0   /* 11 + 16 + 9 + 44 + 10 + 44 + 11 */
+#define MP_AI_ROW_H     44.0
 #define MP_PILL_H       40.0
 #define MP_STRIP_H      30.0
 #define MP_MAX_EXTRA    4
@@ -391,6 +394,20 @@ typedef struct {
     MPLabel *value;
 } mp_proc_row_t;
 
+/* One provider row of the AI 额度 card (Claude / Codex). */
+typedef struct {
+    MPPassView *host;
+    CALayer *dot;
+    MPLabel *name;
+    CALayer *pillBg;
+    MPLabel *pill;
+    MPLabel *value;
+    MPGradientBarView *bar;
+    MPLabel *sub;
+    MPLabel *reset;
+    int band;            /* -1 unknown, 0 <70%, 1 70-89%, 2 >=90%, 3 unavailable */
+} mp_ai_row_t;
+
 @implementation MPDashboardView {
     MPSettings *_settings;
     CGFloat _cornerRadius;
@@ -502,6 +519,25 @@ typedef struct {
     mp_cstr_t c_memRowName[MP_TOP_PROCS], c_memRowVal[MP_TOP_PROCS];
     mp_cstr_t c_toggleWidget;
     int _cpuRowHot[MP_TOP_PROCS];
+
+    /* v2.1 AI quota card */
+    mp_ai_quota_t _aiQuota;
+    BOOL _hasAIQuota;
+    int64_t _aiMinute;
+    MPGlassCard *_aiCard;
+    MPLabel *_aiFresh;
+    MPGlassIconButton *_aiRefreshBtn;
+    mp_ai_row_t _aiRows[2];
+    mp_cstr_t c_aiFresh, c_aiPill[2], c_aiValue[2], c_aiSub[2], c_aiReset[2];
+
+    /* v2.1 compact AI strip */
+    MPGlassCard *_cAIStrip;
+    MPLabel *_cAILabel[2];
+    int _cAIBand[2];
+    mp_cstr_t c_cAI[2];
+
+    /* v2.1 settings switch */
+    NSSwitch *_aiSwitch;
 }
 
 #pragma mark - Init
@@ -520,6 +556,9 @@ typedef struct {
         _extraCount = -1;
         for (int i = 0; i < 1 + MP_MAX_EXTRA; i++) { _volStatus[i] = -1; _volIconKind[i] = -1; }
         for (int i = 0; i < MP_TOP_PROCS; i++) _cpuRowHot[i] = -1;
+        _aiRows[0].band = _aiRows[1].band = -1;
+        _cAIBand[0] = _cAIBand[1] = -1;
+        _aiMinute = -1;
         _themedCards = [NSMutableArray arrayWithCapacity:10];
 
         self.wantsLayer = YES;
@@ -1243,7 +1282,21 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     _loginSwitch.action = @selector(loginSwitchChanged:);
     [_setDrawer addSubview:_loginSwitch];
 
-    MPPassView *divider = [[MPPassView alloc] initWithFrame:NSMakeRect(11, 185, MP_INNER - 22, 1)];
+    /* v2.1: AI quota card toggle (measured label, never truncated). */
+    MPLabel *at = MPAdd(_setDrawer, MPMakeLabel(MPFont(10.5, NSFontWeightMedium), MPWhite(0.75), NSTextAlignmentLeft),
+                        NSMakeRect(11, 186, 120, 14));
+    at.stringValue = @"显示 AI 额度";
+    at.frame = NSMakeRect(11, 186, MAX(120.0, at.textWidth + 2 * MP_LABEL_INSET + 2), 14);
+    _aiSwitch = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    _aiSwitch.controlSize = NSControlSizeMini;
+    [_aiSwitch sizeToFit];
+    NSSize asw = _aiSwitch.frame.size;
+    _aiSwitch.frame = NSMakeRect(MP_INNER - 11 - asw.width, 183 + (20 - asw.height) / 2.0, asw.width, asw.height);
+    _aiSwitch.target = self;
+    _aiSwitch.action = @selector(aiSwitchChanged:);
+    [_setDrawer addSubview:_aiSwitch];
+
+    MPPassView *divider = [[MPPassView alloc] initWithFrame:NSMakeRect(11, 213, MP_INNER - 22, 1)];
     divider.wantsLayer = YES;
     divider.layer.backgroundColor = MPWhite(0.09).CGColor;
     [_setDrawer addSubview:divider];
@@ -1253,7 +1306,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         MPDashboardView *s = weakSelf;
         if (s.onResetPosition) s.onResetPosition();
     } label:NULL];
-    reset.frame = NSMakeRect(11, 196, reset.frame.size.width, 24);
+    reset.frame = NSMakeRect(11, 224, reset.frame.size.width, 24);
     [_setDrawer addSubview:reset];
 
     MPLabel *toggleLabel = nil;
@@ -1263,7 +1316,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         [s applySettingsAnimated:YES];
     } label:&toggleLabel];
     _btnToggleWidgetLabel = toggleLabel;
-    _btnToggleWidget.frame = NSMakeRect(NSMaxX(reset.frame) + 8, 196, _btnToggleWidget.frame.size.width, 24);
+    _btnToggleWidget.frame = NSMakeRect(NSMaxX(reset.frame) + 8, 224, _btnToggleWidget.frame.size.width, 24);
     [_setDrawer addSubview:_btnToggleWidget];
 
     MPGlassCard *quit = [self textButton:@"退出" color:MPRGB(1.0, 0.45, 0.50, 1) fill:MPRGB(1.0, 0.35, 0.42, 0.16) bold:YES action:^{
@@ -1271,7 +1324,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         if (s.onQuit) s.onQuit();
     } label:NULL];
     CGFloat qw = 52;
-    quit.frame = NSMakeRect(MP_INNER - 11 - qw, 196, qw, 24);
+    quit.frame = NSMakeRect(MP_INNER - 11 - qw, 224, qw, 24);
     quit.textLabel.frame = NSMakeRect(0, 4.5, qw, 14);
     [_setDrawer addSubview:quit];
 
@@ -1282,6 +1335,12 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
 - (void)loginSwitchChanged:(NSSwitch *)sender {
     _settings.launchAtLogin = (sender.state == NSControlStateValueOn);
     sender.state = _settings.launchAtLogin ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)aiSwitchChanged:(NSSwitch *)sender {
+    _settings.showAIQuota = (sender.state == NSControlStateValueOn);
+    sender.state = _settings.showAIQuota ? NSControlStateValueOn : NSControlStateValueOff;
+    [self applySettingsAnimated:YES];
 }
 
 - (void)applySettingsChips {
@@ -1297,6 +1356,8 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         MPChipSetSelected(_chipsMenuBar[i], (NSInteger)i == _settings.menuBarStyle);
     NSControlStateValue sv = _settings.launchAtLogin ? NSControlStateValueOn : NSControlStateValueOff;
     if (_loginSwitch.state != sv) _loginSwitch.state = sv;
+    NSControlStateValue av = _settings.showAIQuota ? NSControlStateValueOn : NSControlStateValueOff;
+    if (_aiSwitch.state != av) _aiSwitch.state = av;
     MPSetText(_btnToggleWidgetLabel, c_toggleWidget, _settings.widgetVisible ? "隐藏组件" : "显示组件");
 }
 
@@ -1350,12 +1411,22 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         _cStrip.frame = NSMakeRect(MP_PAD_X, y + 8, MP_INNER, MP_STRIP_H);
         y += 8 + MP_STRIP_H;
         [self layoutCompactNet];
+        if (_settings.showAIQuota) {
+            [self ensureCompactAIStrip];
+            _cAIStrip.hidden = NO;
+            _cAIStrip.frame = NSMakeRect(MP_PAD_X, y + 8, MP_INNER, MP_STRIP_H);
+            y += 8 + MP_STRIP_H;
+        } else {
+            _cAIStrip.hidden = YES;
+        }
+        _aiCard.hidden = YES;
         if (_fullBuilt) _cpuCard.hidden = _memCard.hidden = _storageCard.hidden = _netCard.hidden = _sysCard.hidden = YES;
         _cpuDrawer.hidden = YES;
         _memDrawer.hidden = YES;
     } else {
         [self ensureFullBody];
         if (_compactBuilt) _cCpuPill.hidden = _cMemPill.hidden = _cStrip.hidden = YES;
+        _cAIStrip.hidden = YES;
         _cpuCard.hidden = _memCard.hidden = _storageCard.hidden = _netCard.hidden = _sysCard.hidden = NO;
         _cpuCard.frame = NSMakeRect(MP_PAD_X, y + MP_GAP, MP_CARD_W, MP_RING_CARD_H);
         _memCard.frame = NSMakeRect(MP_PAD_X + MP_CARD_W + MP_GAP, y + MP_GAP, MP_CARD_W, MP_RING_CARD_H);
@@ -1383,6 +1454,15 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         [self layoutStorage];
         y += MP_GAP + sh;
 
+        if (_settings.showAIQuota) {
+            [self ensureAICard];
+            _aiCard.hidden = NO;
+            _aiCard.frame = NSMakeRect(MP_PAD_X, y + MP_GAP, MP_INNER, MP_AI_CARD_H);
+            y += MP_GAP + MP_AI_CARD_H;
+        } else {
+            _aiCard.hidden = YES;
+        }
+
         _netCard.frame = NSMakeRect(MP_PAD_X, y + MP_GAP, 10, MP_FOOTER_H);
         [self layoutFooter];
         y += MP_GAP + MP_FOOTER_H;
@@ -1396,6 +1476,9 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     } else {
         _setDrawer.hidden = YES;
     }
+
+    /* Card / strip may have just become visible: sync its texts (strcmp-cheap). */
+    if (_settings.showAIQuota && _hasAIQuota) [self renderAIQuota];
 
     y += MP_PAD_Y;
     _idealHeight = ceil(y);
@@ -1484,6 +1567,9 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
     if (!e) return;
     _lastEngine = e;
     char buf[MP_CSTR], a[48], b[48];
+
+    /* AI quota relative texts ("X分钟前", "2天11小时后重置") advance once per minute. */
+    if (_hasAIQuota && _settings.showAIQuota && (int64_t)time(NULL) / 60 != _aiMinute) [self renderAIQuota];
 
     /* ---- header ---- */
     mp_health_t health;
@@ -1714,6 +1800,309 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
         mp_fmt_uptime(e->uptime_sec, a, sizeof a);
         snprintf(buf, sizeof buf, "已运行 %s", a);
         MPSetText(_sysSub, c_sysSub, buf);
+    }
+}
+
+#pragma mark - AI quota (v2.1)
+
+/* Claude terracotta / Codex emerald accents. */
+static NSColor *MPAIAccent(int i) {
+    return i == 0 ? MPRGB(0xE0 / 255.0, 0x7A / 255.0, 0x5F / 255.0, 1)
+                  : MPRGB(0x10 / 255.0, 0xB9 / 255.0, 0x81 / 255.0, 1);
+}
+
+static int MPAIBand(const mp_provider_quota_t *p) {
+    if (!p->available) return 3;
+    if (p->primary_used_pct >= 90.0f) return 2;
+    if (p->primary_used_pct >= 70.0f) return 1;
+    return 0;
+}
+
+static NSColor *MPAIValueColor(int band) {
+    switch (band) {
+        case 1:  return MPRGB(0.98, 0.72, 0.22, 1);
+        case 2:  return MPRGB(0.99, 0.36, 0.42, 1);
+        case 3:  return MPWhite(0.45);
+        default: return [NSColor whiteColor];
+    }
+}
+
+static void MPAIBarColors(int provider, int band, NSColor *__strong *start, NSColor *__strong *end) {
+    switch (band) {
+        case 1:  *start = MPRGB(0.97, 0.64, 0.16, 1); *end = MPRGB(1.0, 0.78, 0.26, 1); break;
+        case 2:  *start = MPRGB(0.96, 0.28, 0.42, 1); *end = MPRGB(1.0, 0.46, 0.36, 1); break;
+        default:
+            if (provider == 0) { *start = MPRGB(0xE0 / 255.0, 0x7A / 255.0, 0x5F / 255.0, 1); *end = MPRGB(0xF5 / 255.0, 0x9E / 255.0, 0x0B / 255.0, 1); }
+            else               { *start = MPRGB(0x10 / 255.0, 0xB9 / 255.0, 0x81 / 255.0, 1); *end = MPRGB(0x38 / 255.0, 0xBD / 255.0, 0xF8 / 255.0, 1); }
+            break;
+    }
+}
+
+/* "70.3%" or "3%" (whole numbers drop the decimal). */
+static void MPAIFmtPct(float v, char *out, size_t len) {
+    if (fabsf(v - roundf(v)) < 0.05f) snprintf(out, len, "%d%%", (int)lroundf(v));
+    else snprintf(out, len, "%.1f%%", v);
+}
+
+static const char *MPAIWindowName(int32_t mins, char *tmp, size_t len) {
+    if (mins == 10080) return "周额度";
+    if (mins == 300) return "5h";
+    if (mins > 0 && mins % 1440 == 0) { snprintf(tmp, len, "%d天额度", mins / 1440); return tmp; }
+    if (mins > 0 && mins % 60 == 0) { snprintf(tmp, len, "%dh", mins / 60); return tmp; }
+    return "";
+}
+
+static void MPAIFmtReset(int64_t resetsAt, int64_t now, char *out, size_t len) {
+    if (resetsAt <= 0) { out[0] = '\0'; return; }
+    int64_t d = resetsAt - now;
+    if (d <= 0) { strlcpy(out, "即将重置", len); return; }
+    int days = (int)(d / 86400), hours = (int)((d % 86400) / 3600), mins = (int)((d % 3600) / 60);
+    if (days > 0) {
+        if (hours > 0) snprintf(out, len, "%d天%d小时后重置", days, hours);
+        else snprintf(out, len, "%d天后重置", days);
+    } else if (hours > 0) {
+        if (mins > 0) snprintf(out, len, "%d小时%d分后重置", hours, mins);
+        else snprintf(out, len, "%d小时后重置", hours);
+    } else {
+        snprintf(out, len, "%d分钟后重置", mins > 0 ? mins : 1);
+    }
+}
+
+- (void)buildAIRow:(int)i title:(NSString *)title {
+    const CGFloat rowW = MP_INNER - 22;
+    mp_ai_row_t *r = &_aiRows[i];
+    NSColor *accent = MPAIAccent(i);
+    r->host = [[MPPassView alloc] initWithFrame:NSMakeRect(11, 0, rowW, MP_AI_ROW_H)];
+    r->dot = [CALayer layer];
+    r->dot.actions = MPNoActions();
+    r->dot.frame = CGRectMake(0, 5.5, 6, 6);
+    r->dot.cornerRadius = 3;
+    r->dot.backgroundColor = accent.CGColor;
+    [r->host.layer addSublayer:r->dot];
+
+    r->name = MPMakeLabel(MPFont(12, NSFontWeightSemibold), [NSColor whiteColor], NSTextAlignmentLeft);
+    r->name.stringValue = title;
+    r->name.frame = NSMakeRect(8, 0, r->name.textWidth + 2 * MP_LABEL_INSET + 2, 17);
+    [r->host.layer addSublayer:r->name];
+
+    r->pillBg = [CALayer layer];
+    r->pillBg.actions = MPNoActions();
+    r->pillBg.cornerRadius = 7.5;
+    r->pillBg.backgroundColor = [accent colorWithAlphaComponent:0.16].CGColor;
+    r->pillBg.borderColor = [accent colorWithAlphaComponent:0.30].CGColor;
+    r->pillBg.borderWidth = 0.5;
+    r->pillBg.hidden = YES;
+    [r->host.layer addSublayer:r->pillBg];
+    NSColor *pillText = i == 0 ? MPRGB(0.97, 0.70, 0.60, 1) : MPRGB(0.45, 0.90, 0.72, 1);
+    r->pill = MPMakeLabel(MPFont(9, NSFontWeightSemibold), pillText, NSTextAlignmentCenter);
+    r->pill.hidden = YES;
+    [r->host.layer addSublayer:r->pill];
+
+    r->value = MPMakeLabel(MPRounded(12.5, NSFontWeightBold), [NSColor whiteColor], NSTextAlignmentRight);
+    [r->host.layer addSublayer:r->value];
+
+    NSColor *s0, *s1;
+    MPAIBarColors(i, 0, &s0, &s1);
+    r->bar = [[MPGradientBarView alloc] initWithFrame:NSMakeRect(0, 21, rowW, 5) startColor:s0 endColor:s1];
+    [r->host addSubview:r->bar];
+
+    r->sub = MPMakeLabel(MPMono(9.5, NSFontWeightRegular), MPWhite(0.54), NSTextAlignmentLeft);
+    [r->host.layer addSublayer:r->sub];
+    r->reset = MPMakeLabel(MPMono(9.5, NSFontWeightRegular), MPWhite(0.46), NSTextAlignmentRight);
+    [r->host.layer addSublayer:r->reset];
+    [_aiCard addSubview:r->host];
+}
+
+- (void)ensureAICard {
+    if (_aiCard) return;
+    __weak __typeof__(self) weakSelf = self;
+    _aiCard = [self themedCardWithRadius:14];
+
+    MPIconView *icon = MPMakeIcon(@"sparkles", 11, NSFontWeightSemibold, MPRGB(0.98, 0.78, 0.36, 1));
+    icon.frame = NSMakeRect(11, 11, 14, 14);
+    [_aiCard addSubview:icon];
+    MPLabel *t = MPAdd(_aiCard, MPMakeLabel(MPFont(11.5, NSFontWeightSemibold), MPWhite(0.88), NSTextAlignmentLeft),
+                       NSMakeRect(30, 10, 80, 16));
+    t.stringValue = @"AI 额度";
+    t.frame = NSMakeRect(30, 10, t.textWidth + 2 * MP_LABEL_INSET + 2, 16);
+
+    _aiRefreshBtn = [[MPGlassIconButton alloc] initWithFrame:NSMakeRect(MP_INNER - 9 - 20, 8, 20, 20)
+                                                  symbolName:@"arrow.clockwise"
+                                                     tooltip:@"立即刷新 AI 额度"];
+    _aiRefreshBtn.activeColor = MPRGB(0.98, 0.78, 0.36, 1);
+    _aiRefreshBtn.onClick = ^{
+        MPDashboardView *s = weakSelf; if (!s) return;
+        if (s.onRefreshAIQuota) s.onRefreshAIQuota();
+    };
+    [_aiCard addSubview:_aiRefreshBtn];
+
+    _aiFresh = MPAdd(_aiCard, MPMakeLabel(MPFont(9.5, NSFontWeightRegular), MPWhite(0.42), NSTextAlignmentRight),
+                     NSMakeRect(120, 12, 60, 13));
+
+    [self buildAIRow:0 title:@"Claude"];
+    [self buildAIRow:1 title:@"Codex"];
+    _aiRows[0].host.frame = NSMakeRect(11, 11 + 16 + 9, MP_INNER - 22, MP_AI_ROW_H);
+    _aiRows[1].host.frame = NSMakeRect(11, 11 + 16 + 9 + MP_AI_ROW_H + 10, MP_INNER - 22, MP_AI_ROW_H);
+
+    [_content addSubview:_aiCard];
+    [self applyThemeToCards];
+    c_aiFresh[0] = '\x01';
+    for (int i = 0; i < 2; i++) { c_aiPill[i][0] = c_aiValue[i][0] = c_aiSub[i][0] = c_aiReset[i][0] = '\x01'; }
+    _aiMinute = -1;
+    [self renderAIQuota];
+}
+
+- (void)ensureCompactAIStrip {
+    if (_cAIStrip) return;
+    _cAIStrip = [self themedCardWithRadius:11];
+    const CGFloat half = MP_INNER / 2.0;
+    for (int i = 0; i < 2; i++) {
+        CGFloat x0 = i == 0 ? 10 : half + 6;
+        CALayer *dot = [CALayer layer];
+        dot.actions = MPNoActions();
+        dot.frame = CGRectMake(x0, 12, 6, 6);
+        dot.cornerRadius = 3;
+        dot.backgroundColor = MPAIAccent(i).CGColor;
+        [_cAIStrip.layer addSublayer:dot];
+        _cAILabel[i] = MPAdd(_cAIStrip, MPMakeLabel(MPMono(11, NSFontWeightMedium), MPWhite(0.88), NSTextAlignmentLeft),
+                             NSMakeRect(x0 + 8, 7.5, half - 8 - 18, 15));
+        c_cAI[i][0] = '\x01';
+        _cAIBand[i] = -1;
+    }
+    [_content addSubview:_cAIStrip];
+    [self applyThemeToCards];
+    _aiMinute = -1;
+    [self renderAIQuota];
+}
+
+- (void)updateAIQuota:(const mp_ai_quota_t *)quota animated:(BOOL)animated {
+    if (!quota) return;
+    _aiQuota = *quota;
+    _hasAIQuota = YES;
+    [self renderAIQuotaAnimated:animated];
+}
+
+- (void)renderAIQuota { [self renderAIQuotaAnimated:NO]; }
+
+- (void)renderAIQuotaAnimated:(BOOL)animated {
+    if (!_hasAIQuota) return;
+    const int64_t now = (int64_t)time(NULL);
+    _aiMinute = now / 60;
+    const mp_ai_quota_t *q = &_aiQuota;
+    const mp_provider_quota_t *prov[2] = { &q->claude, &q->codex };
+    char buf[MP_CSTR], pa[24], pb[24], wn[24];
+
+    /* ---- compact strip ---- */
+    if (_cAIStrip && !_cAIStrip.hidden) {
+        static const char *names[2] = { "Claude", "Codex" };
+        for (int i = 0; i < 2; i++) {
+            const mp_provider_quota_t *p = prov[i];
+            if (p->available) snprintf(buf, sizeof buf, "%s 剩 %d%%", names[i], (int)lroundf(100.0f - p->primary_used_pct));
+            else snprintf(buf, sizeof buf, "%s %s", names[i], p->loading ? "读取中…" : "未获取");
+            if (MPSetText(_cAILabel[i], c_cAI[i], buf)) {
+                CGFloat x0 = i == 0 ? 10 : MP_INNER / 2.0 + 6;
+                CGFloat maxW = (i == 0 ? MP_INNER / 2.0 - 4 : MP_INNER - 6) - (x0 + 8);
+                _cAILabel[i].frame = NSMakeRect(x0 + 8, 7.5, MAX(maxW, _cAILabel[i].textWidth + 2 * MP_LABEL_INSET + 2), 15);
+            }
+            int band = MPAIBand(p);
+            if (band != _cAIBand[i]) {
+                _cAIBand[i] = band;
+                _cAILabel[i].mpColor = band == 0 ? MPWhite(0.88) : MPAIValueColor(band);
+            }
+        }
+    }
+
+    if (!_aiCard || _aiCard.hidden) return;
+
+    /* ---- header freshness ---- */
+    int64_t up = MAX(q->claude.updated_at, q->codex.updated_at);
+    if (q->refreshing) {
+        strlcpy(buf, "刷新中…", sizeof buf);
+    } else if (up <= 0) {
+        buf[0] = '\0';
+    } else {
+        int64_t age = now - up;
+        if (age < 60) strlcpy(buf, "刚刚", sizeof buf);
+        else if (age < 3600) snprintf(buf, sizeof buf, "%d分钟前", (int)(age / 60));
+        else if (age < 86400) snprintf(buf, sizeof buf, "%d小时前", (int)(age / 3600));
+        else snprintf(buf, sizeof buf, "%d天前", (int)(age / 86400));
+    }
+    if (MPSetText(_aiFresh, c_aiFresh, buf)) {
+        CGFloat fw = _aiFresh.textWidth + 2 * MP_LABEL_INSET + 2;
+        _aiFresh.frame = NSMakeRect(NSMinX(_aiRefreshBtn.frame) - 5 - fw, 12, fw, 13);
+    }
+    _aiRefreshBtn.active = q->refreshing;
+
+    /* ---- provider rows ---- */
+    const CGFloat rowW = MP_INNER - 22;
+    for (int i = 0; i < 2; i++) {
+        const mp_provider_quota_t *p = prov[i];
+        mp_ai_row_t *r = &_aiRows[i];
+
+        /* Plan pill: measured, sits right after the measured name. */
+        if (MPSetText(r->pill, c_aiPill[i], p->plan_label)) {
+            BOOL show = p->plan_label[0] != '\0';
+            r->pill.hidden = !show;
+            r->pillBg.hidden = !show;
+            if (show) {
+                CGFloat pillX = ceil(8 + MP_LABEL_INSET + (r->name.textWidth) + 7);
+                CGFloat pillW = ceil(r->pill.textWidth + 12);
+                CGFloat lh = MPLineHeight(r->pill.mpFont);
+                r->pillBg.frame = CGRectMake(pillX, 1, pillW, 15);
+                r->pill.frame = NSMakeRect(pillX, 1 + floor((15.0 - lh) / 2.0), pillW, lh);
+            }
+        }
+
+        /* Remaining value. */
+        if (p->available) snprintf(buf, sizeof buf, "剩 %d%%", (int)lroundf(100.0f - p->primary_used_pct));
+        else strlcpy(buf, p->loading ? "读取中…" : "未获取", sizeof buf);
+        if (MPSetText(r->value, c_aiValue[i], buf)) {
+            CGFloat vw = r->value.textWidth + 2 * MP_LABEL_INSET + 2;
+            r->value.frame = NSMakeRect(rowW - vw, -1, vw, 18);
+        }
+
+        int band = MPAIBand(p);
+        if (band != r->band) {
+            r->band = band;
+            NSColor *s0, *s1;
+            MPAIBarColors(i, band == 3 ? 0 : band, &s0, &s1);
+            [r->bar setStartColor:s0 endColor:s1];
+            r->value.mpColor = MPAIValueColor(band);
+        }
+        [r->bar updateFraction:p->available ? p->primary_used_pct / 100.0 : 0.0 animated:animated];
+
+        /* Sub-line: window usage (+ secondary / free reset credits). */
+        if (p->available) {
+            MPAIFmtPct(p->primary_used_pct, pa, sizeof pa);
+            const char *w = MPAIWindowName(p->primary_window_mins, wn, sizeof wn);
+            int n = snprintf(buf, sizeof buf, "%s已用 %s", w, pa);
+            if (p->has_secondary && n > 0 && (size_t)n < sizeof buf) {
+                char wn2[24];
+                MPAIFmtPct(p->secondary_used_pct, pb, sizeof pb);
+                const char *w2 = MPAIWindowName(p->secondary_window_mins, wn2, sizeof wn2);
+                snprintf(buf + n, sizeof buf - (size_t)n, " · %s %s", w2, pb);
+            } else if (p->reset_credits > 0 && n > 0 && (size_t)n < sizeof buf) {
+                snprintf(buf + n, sizeof buf - (size_t)n, " · 赠 %d次重置", (int)p->reset_credits);
+            }
+        } else if (p->error_msg[0]) {
+            strlcpy(buf, p->error_msg, sizeof buf);
+        } else {
+            strlcpy(buf, p->loading ? "正在读取额度…" : "暂无数据", sizeof buf);
+        }
+        BOOL subChanged = MPSetText(r->sub, c_aiSub[i], buf);
+
+        if (p->available) MPAIFmtReset(p->primary_resets_at, now, buf, sizeof buf);
+        else buf[0] = '\0';
+        BOOL resetChanged = MPSetText(r->reset, c_aiReset[i], buf);
+
+        if (subChanged || resetChanged) {
+            /* Both texts measured: the reset label keeps its full width, the
+             * usage line takes the rest (they never overlap at 330pt). */
+            CGFloat rw = r->reset.textWidth > 0 ? r->reset.textWidth + 2 * MP_LABEL_INSET + 2 : 0;
+            r->reset.frame = NSMakeRect(rowW - rw, 31, rw, 13);
+            CGFloat sw = r->sub.textWidth + 2 * MP_LABEL_INSET + 2;
+            r->sub.frame = NSMakeRect(0, 31, MAX(sw, rowW - rw - 6), 13);
+        }
     }
 }
 

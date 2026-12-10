@@ -10,6 +10,9 @@
  *    serial utility queue, only while a CPU/Memory drawer is open on a
  *    visible surface; it is destroyed and freed as soon as the drawer closes.
  *  - Thermal / mount / power-source changes are event driven.
+ *  - v2.1 AI quota: Frame-0 cache load, one non-blocking refresh ~600 ms after
+ *    launch, then every 300 s only while the card is enabled AND the widget
+ *    or popover is visible (timer is torn down otherwise).
  */
 #import <AppKit/AppKit.h>
 #import <IOKit/ps/IOPowerSources.h>
@@ -23,6 +26,7 @@
 #import "MPSettings.h"
 #import "MPDashboardView.h"
 #import "MPWidgetController.h"
+#import "MPQuotaMonitor.h"
 #include "../core/mp_core.h"
 
 static NSString *const kMPBundleID = @"com.giftedprofessor.macpulse";
@@ -133,6 +137,9 @@ static void mp_power_source_changed(void *context) {
     dispatch_source_t _procTimer;
 
     CFRunLoopSourceRef _powerSource;
+
+    MPQuotaMonitor *_quota;
+    dispatch_source_t _quotaTimer;
 }
 
 #pragma mark - Launch
@@ -151,6 +158,10 @@ static void mp_power_source_changed(void *context) {
     _prevStatusLevel = -1;
     _prevTitle[0] = '\x01';
     _settings = [MPSettings shared];
+
+    /* v2.1: AI quota snapshot from disk before the first frame (no network). */
+    _quota = [[MPQuotaMonitor alloc] init];
+    [_quota loadCachedSync];
 
     /* Engine: one-time init on the main thread. */
     mp_engine_init(&g_engine);
@@ -171,6 +182,7 @@ static void mp_power_source_changed(void *context) {
     [self setupWidget];
     [self setupStatusItem];
     [self startTimer];
+    [self setupQuotaMonitor];
 
     [_widget showIfEnabled];
     [_widget.dashboardView updateWithEngine:&g_engine animated:NO];
@@ -195,12 +207,19 @@ static void mp_power_source_changed(void *context) {
         MPAppDelegate *s = weakSelf; if (!s || !s->_engineReady) return;
         [s refreshPurgeable:mp_now_ns() initial:YES];
     });
+    /* 600 ms: first live AI quota refresh, fully off the main thread. */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        MPAppDelegate *s = weakSelf; if (!s) return;
+        if (s->_settings.showAIQuota) [s->_quota refreshIfStale:NO];
+        [s updateQuotaTimer];
+    });
     /* 1.5 s: AppKit / CoreServices init + warm-up done -> reclaim fragmentation. */
     mp_pressure_relief_async(1500);
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     if (_timer) dispatch_source_cancel(_timer);
+    if (_quotaTimer) { dispatch_source_cancel(_quotaTimer); _quotaTimer = nil; }
     [self stopProcSampler];
     if (_powerSource) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), _powerSource, kCFRunLoopDefaultMode);
@@ -249,6 +268,10 @@ static void mp_power_source_changed(void *context) {
     /* Placement / visibility are applied by MPWidgetController's own observer;
      * its onVisibilityChange callback re-evaluates the proc sampler. */
     if ([key isEqualToString:@"refreshInterval"]) [self startTimer];
+    if ([key isEqualToString:@"showAIQuota"]) {
+        if (_settings.showAIQuota) [_quota refreshIfStale:NO];
+        [self updateQuotaTimer];
+    }
     _prevTitle[0] = '\x01'; /* force menu bar title re-evaluation */
     [_widget.dashboardView applySettingsAnimated:YES];
     [_popoverView applySettingsAnimated:YES];
@@ -276,6 +299,10 @@ static void mp_power_source_changed(void *context) {
     if (!dv.onQuit) {
         dv.onQuit = ^{ [NSApp terminate:nil]; };
     }
+    dv.onRefreshAIQuota = ^{
+        MPAppDelegate *s = weakSelf; if (!s) return;
+        [s->_quota refreshIfStale:YES];
+    };
     void (^prevSection)(MPExpandSection) = dv.onExpandedSectionChange;
     dv.onExpandedSectionChange = ^(MPExpandSection s) {
         if (prevSection) prevSection(s);
@@ -292,7 +319,9 @@ static void mp_power_source_changed(void *context) {
     BOOL was = _widgetWasVisible;
     _widgetWasVisible = visible;
     if (visible) [self refreshNowAnimated:NO];
+    if (visible && _settings.showAIQuota) [_quota refreshIfStale:NO]; /* only if > 300 s old */
     [self updateProcSampler];
+    [self updateQuotaTimer];
     if (was && !visible) mp_pressure_relief_async(0); /* transitioned to occluded/hidden */
 }
 
@@ -356,6 +385,41 @@ static void mp_power_source_changed(void *context) {
 - (void)pushToVisibleViewsAnimated:(BOOL)animated {
     if (_widget.isActuallyVisible) [_widget.dashboardView updateWithEngine:&g_engine animated:animated];
     if ([self popoverVisible]) [_popoverView updateWithEngine:&g_engine animated:animated];
+}
+
+#pragma mark - AI quota (v2.1)
+
+- (void)setupQuotaMonitor {
+    __weak __typeof__(self) weakSelf = self;
+    _quota.onUpdate = ^(const mp_ai_quota_t *q) {
+        MPAppDelegate *s = weakSelf; if (!s) return;
+        /* Widget always receives the snapshot (cheap strcmp path) so it is
+         * already current when it becomes visible again. */
+        [s->_widget.dashboardView updateAIQuota:q animated:s->_widget.isActuallyVisible];
+        if ([s popoverVisible]) [s->_popoverView updateAIQuota:q animated:YES];
+    };
+    /* Frame 0: the widget dashboard renders cached numbers immediately. */
+    [_widget.dashboardView updateAIQuota:_quota.quota animated:NO];
+}
+
+/* 300 s refresh timer exists only while the AI card is enabled and a
+ * dashboard surface is on screen. */
+- (void)updateQuotaTimer {
+    BOOL need = _settings.showAIQuota && (_widget.isActuallyVisible || [self popoverVisible]);
+    if (need && !_quotaTimer) {
+        uint64_t iv = (uint64_t)MP_QUOTA_AUTO_INTERVAL_SEC * NSEC_PER_SEC;
+        _quotaTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        __weak __typeof__(self) weakSelf = self;
+        dispatch_source_set_event_handler(_quotaTimer, ^{
+            MPAppDelegate *s = weakSelf; if (!s) return;
+            if (s->_settings.showAIQuota) [s->_quota refreshIfStale:NO];
+        });
+        dispatch_source_set_timer(_quotaTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)iv), iv, iv / 10);
+        dispatch_resume(_quotaTimer);
+    } else if (!need && _quotaTimer) {
+        dispatch_source_cancel(_quotaTimer);
+        _quotaTimer = nil;
+    }
 }
 
 #pragma mark - Cold APFS purgeable probe
@@ -567,6 +631,10 @@ static void mp_power_source_changed(void *context) {
     dv.onToggleDesktopWidget = ^{ [weakSelf toggleDesktopWidget]; };
     dv.onQuit = ^{ [NSApp terminate:nil]; };
     dv.onExpandedSectionChange = ^(MPExpandSection s) { [weakSelf updateProcSampler]; };
+    dv.onRefreshAIQuota = ^{
+        MPAppDelegate *s = weakSelf; if (!s) return;
+        [s->_quota refreshIfStale:YES];
+    };
 
     NSViewController *vc = [[NSViewController alloc] init];
     vc.view = dv;
@@ -576,6 +644,7 @@ static void mp_power_source_changed(void *context) {
 
     mp_tick(&g_engine, MP_SAMPLE_STEADY | MP_SAMPLE_VOLUMES);
     _lastVolumeNs = mp_now_ns();
+    [dv updateAIQuota:_quota.quota animated:NO];
     [dv updateWithEngine:&g_engine animated:NO];
     pop.contentSize = NSMakeSize(MPDashboardWidgetWidth, ceil(dv.idealHeight));
     [pop showRelativeToRect:sender.bounds ofView:sender preferredEdge:NSRectEdgeMinY];
@@ -583,6 +652,8 @@ static void mp_power_source_changed(void *context) {
     [self updateStatusItem];
     [self maybeRefreshPurgeable:mp_now_ns()];
     [self updateProcSampler];
+    if (_settings.showAIQuota) [_quota refreshIfStale:NO]; /* only if > 300 s old */
+    [self updateQuotaTimer];
 }
 
 - (void)popoverDidClose:(NSNotification *)notification {
@@ -595,6 +666,7 @@ static void mp_power_source_changed(void *context) {
         if (self->_popover == pop) self->_popover = nil;
     });
     [self updateProcSampler];
+    [self updateQuotaTimer];
     /* Popover view tree is gone: reclaim once AppKit's close teardown drains. */
     mp_pressure_relief_async(300);
 }

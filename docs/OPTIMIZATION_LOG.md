@@ -68,3 +68,12 @@ Executed by local Claude Code (`opus`, `effort: high`) and independently verifie
 - **Physical Footprint**: flat **`23.00 MB`** from `t=0s` to `t=179s` (**`+0.00 MB` drift!**).
 - **Peak Physical Footprint**: capped at **`23.70 MB`** (vs v1 **`227.50 MB`**).
 - **Memory Leaks**: **`0 leaks`** across all 12 periodic `leaks` sweeps.
+
+## 2026-12-10 03:40–03:58 CST — v2.1.0 (WP4): Live Claude & Codex Quota Card
+
+- Implemented `v2/ui/MPQuotaMonitor.h/.m` (pure Objective-C + C structs, background serial utility queue, zero-token persistence):
+  - **Claude (`Max 20x`)**: Silent Keychain OAuth lookup via `/usr/bin/security` (raw buffer explicitly zeroed immediately after single ephemeral `NSURLSession` request to `https://api.anthropic.com/api/oauth/usage` with automatic `127.0.0.1:7897` proxy fallback). Live verified: `70.5%` used (`剩 30%`), `2天11小时后重置`.
+  - **Codex (`Pro Lite`)**: Fast path reads `~/.claude/codex_rate_limits.json`; live refresh uses `codex app-server --stdio` JSON-RPC (`initialize` + `initialized` + `account/rateLimits/read`) and atomically updates the shared `0600` cache. Live verified: `3%` used (`剩 97%`), `赠 1次重置`, `6天18小时后重置`.
+  - Non-secret cache saved to `~/.claude/macpulse_quota_cache.json` (`0600`) for instant Frame-0 rendering; 300s auto-refresh timer automatically pauses/cancels while widget & popover are occluded/hidden; calls `malloc_zone_pressure_relief(NULL, 0)` after every refresh.
+- Added CleanMyMac dark-glass **`AI 额度`** card (Full Mode + Compact Mode strip + Settings `显示 AI 额度` switch + manual refresh button).
+- Live verified on PID `70240`: **Physical Footprint `23.9 MB` (Peak `24.6 MB`)**, **`0.0%` CPU**, **`0 leaks`**, binary **`259 KB`**, zero Swift/SwiftUI/Combine/Metal dependencies, zero text truncation across all views.
