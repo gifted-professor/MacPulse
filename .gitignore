@@ -6,3 +6,5 @@ benchmarks/bench_v2
 benchmarks/bench_compare
 *.o
 *.dSYM/
+__pycache__/
+*.pyc
