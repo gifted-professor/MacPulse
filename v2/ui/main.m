@@ -27,6 +27,7 @@
 #import "MPDashboardView.h"
 #import "MPWidgetController.h"
 #import "MPQuotaMonitor.h"
+#import "MPDiskScanWindowController.h"
 #include "../core/mp_core.h"
 
 static NSString *const kMPBundleID = @"com.giftedprofessor.macpulse";
@@ -140,6 +141,8 @@ static void mp_power_source_changed(void *context) {
 
     MPQuotaMonitor *_quota;
     dispatch_source_t _quotaTimer;
+
+    MPDiskScanWindowController *_diskScanner;
 }
 
 #pragma mark - Launch
@@ -215,9 +218,18 @@ static void mp_power_source_changed(void *context) {
     });
     /* 1.5 s: AppKit / CoreServices init + warm-up done -> reclaim fragmentation. */
     mp_pressure_relief_async(1500);
+
+    /* Optional CLI argument for opening the AI Disk Scanner window directly. */
+    if ([[NSProcessInfo processInfo].arguments containsObject:@"--open-disk-scanner"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            [weakSelf openDiskScannerForVolume:@"/"];
+        });
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [_diskScanner cancelActiveTasks];
+    _diskScanner = nil;
     if (_timer) dispatch_source_cancel(_timer);
     if (_quotaTimer) { dispatch_source_cancel(_quotaTimer); _quotaTimer = nil; }
     [self stopProcSampler];
@@ -302,6 +314,9 @@ static void mp_power_source_changed(void *context) {
     dv.onRefreshAIQuota = ^{
         MPAppDelegate *s = weakSelf; if (!s) return;
         [s->_quota refreshIfStale:YES];
+    };
+    dv.onOpenDiskScanner = ^(NSString *volPath) {
+        [weakSelf openDiskScannerForVolume:volPath];
     };
     void (^prevSection)(MPExpandSection) = dv.onExpandedSectionChange;
     dv.onExpandedSectionChange = ^(MPExpandSection s) {
@@ -635,6 +650,11 @@ static void mp_power_source_changed(void *context) {
         MPAppDelegate *s = weakSelf; if (!s) return;
         [s->_quota refreshIfStale:YES];
     };
+    dv.onOpenDiskScanner = ^(NSString *volPath) {
+        MPAppDelegate *s = weakSelf; if (!s) return;
+        if (s->_popover.isShown) [s->_popover performClose:nil];
+        [s openDiskScannerForVolume:volPath];
+    };
 
     NSViewController *vc = [[NSViewController alloc] init];
     vc.view = dv;
@@ -688,6 +708,7 @@ static void mp_power_source_changed(void *context) {
     [menu addItem:[self menuItem:_settings.compactMode ? @"展开完整小组件" : @"切换为精简模式"
                           action:@selector(menuToggleCompact) key:@""]];
     [menu addItem:[self menuItem:@"重置小组件位置" action:@selector(menuResetPosition) key:@""]];
+    [menu addItem:[self menuItem:@"✦ AI 智能扫盘…" action:@selector(menuOpenDiskScanner) key:@""]];
     [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *login = [self menuItem:@"开机自动启动" action:@selector(menuToggleLaunchAtLogin) key:@""];
     login.state = _settings.launchAtLogin ? NSControlStateValueOn : NSControlStateValueOff;
@@ -717,6 +738,21 @@ static void mp_power_source_changed(void *context) {
 }
 
 - (void)menuToggleLaunchAtLogin { _settings.launchAtLogin = !_settings.launchAtLogin; }
+
+- (void)openDiskScannerForVolume:(nullable NSString *)volumePath {
+    if (!_diskScanner) {
+        _diskScanner = [[MPDiskScanWindowController alloc] initWithInitialVolume:volumePath];
+        __weak __typeof__(self) weakSelf = self;
+        _diskScanner.onWindowClosed = ^{
+            MPAppDelegate *s = weakSelf; if (!s) return;
+            s->_diskScanner = nil;
+            mp_pressure_relief_async(300);
+        };
+    }
+    [_diskScanner showAndFocusWithVolume:volumePath];
+}
+
+- (void)menuOpenDiskScanner { [self openDiskScannerForVolume:@"/"]; }
 
 - (void)menuOpenActivityMonitor {
     [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:@"/System/Applications/Utilities/Activity Monitor.app"]];

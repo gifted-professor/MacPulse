@@ -1,6 +1,6 @@
-# MacPulse v2.1 — 极速零膨胀原生 macOS 桌面系统监控小组件
+# MacPulse v2.2 — 极速零膨胀原生 macOS 桌面系统监控 + Gemini AI 智能扫盘
 
-受 CleanMyMac 顶部面板启发，v2 系列彻底重构为 **纯 C11 零分配遥测核心 + 纯 Objective-C AppKit / GPU CoreAnimation 界面**（零 SwiftUI、零 Combine、零 AttributeGraph、零 Metal 离屏着色器、零常驻子进程），v2.1 新增 **Claude & Codex 实时 AI 额度卡片**，二进制仅 **260 KB**，兼具高颜值与极致性能。
+受 CleanMyMac 顶部面板启发，v2 系列彻底重构为 **纯 C11 零分配遥测核心 + 纯 Objective-C AppKit / GPU CoreAnimation 界面**（零 SwiftUI、零 Combine、零 AttributeGraph、零 Metal 离屏着色器、零常驻子进程），v2.1 新增 **Claude & Codex 实时 AI 额度卡片**，v2.2 新增 **Gemini AI 智能扫盘**（APFS 真实物理占用 + LaunchAgent/软链/运行进程硬护栏 + 单目录深入透视 + 追问对话），二进制仅 **312 KB**，扫盘窗口关闭即释放内存，常驻极度轻量。
 
 ## 核心性能跃迁（v2.0/v2.1 相对 v1.0，Apple M5 Pro / macOS 27.2 实测）
 - **磁盘空间读取**：`16,448 µs` → **`2.55 µs`**（提速 **6,461×**，纯 C `statfs` + 事件驱动挂载监听）
@@ -16,8 +16,9 @@
 > 规范目录：`/Volumes/SN580X/coding/05-本机服务与工具/电脑组件`（旧路径 `/Volumes/SN580X/coding/电脑问题/MacPulse` 保留软链兼容）
 
 - [v2/core/](file:///Volumes/SN580X/coding/05-本机服务与工具/电脑组件/v2/core/)：纯 C11 零分配遥测内核 (`mp_core.h` / `mp_core.c`)
-- [v2/ui/](file:///Volumes/SN580X/coding/05-本机服务与工具/电脑组件/v2/ui/)：纯 Objective-C AppKit + CoreAnimation 界面（含 `MPSettings` / `MPGauges` / `MPQuotaMonitor` / `MPDashboardView` / `MPWidgetController` / `main.m`）
-- [v2/scripts/build_v2.sh](file:///Volumes/SN580X/coding/05-本机服务与工具/电脑组件/v2/scripts/build_v2.sh)：零删除安全编译与安装脚本（`-O3 -flto`）
+- [v2/ui/](file:///Volumes/SN580X/coding/05-本机服务与工具/电脑组件/v2/ui/)：纯 Objective-C AppKit + CoreAnimation 界面（含 `MPSettings` / `MPGauges` / `MPQuotaMonitor` / `MPDiskScanWindowController` / `MPDashboardView` / `MPWidgetController` / `main.m`）
+- [scanner/smart_disk_scan.py](file:///Volumes/SN580X/coding/05-本机服务与工具/电脑组件/scanner/smart_disk_scan.py)：Gemini AI 智能扫盘引擎（纯标准库、多进程 APFS 扫描、过滤 APFS CoW 克隆体虚高、本机 LaunchAgent/软链/核心应用硬护栏、支持 `scan` / `--drill` / `ask` / `report`）
+- [v2/scripts/build_v2.sh](file:///Volumes/SN580X/coding/05-本机服务与工具/电脑组件/v2/scripts/build_v2.sh)：零删除安全编译与安装脚本（`-O3 -flto`，自动将 `smart_disk_scan.py` 打入 App Bundle Resources）
 - [service/](file:///Volumes/SN580X/coding/05-本机服务与工具/电脑组件/service/)：本机服务定义与运维脚本（`com.giftedprofessor.macpulse.plist` + `macpulse-service.sh`）
 - [docs/](file:///Volumes/SN580X/coding/05-本机服务与工具/电脑组件/docs/)：项目管理章程、架构设计、分阶段 Spec（WP1–WP4）、优化日志与完整基准报告
 - [benchmarks/](file:///Volumes/SN580X/coding/05-本机服务与工具/电脑组件/benchmarks/)：v1/v2 可复现微基准测试与长时内存/泄漏压测脚本
@@ -45,6 +46,10 @@ bash service/macpulse-service.sh build-install
 # 3. 启停与 LaunchAgent 同步
 bash service/macpulse-service.sh restart
 bash service/macpulse-service.sh install-agent
+
+# 4. 命令行独立运行 Gemini AI 智能扫盘（同样可在 MacPulse「存储空间」点 ✦ AI 扫盘）
+python3 scanner/smart_disk_scan.py scan --volume / --model agy/gemini-4-hydrogen --md-out /tmp/macpulse_scan.md
+python3 scanner/smart_disk_scan.py ask --question "桌面录屏和 AE 缓存怎么处理最稳？"
 ```
 
 ## 基准复测

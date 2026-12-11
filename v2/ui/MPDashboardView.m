@@ -449,6 +449,7 @@ typedef struct {
 
     /* storage */
     MPLabel *_storageCount;
+    MPGlassCard *_aiScanBtn;
     MPGlassCard *_volRow[1 + MP_MAX_EXTRA];
     MPLabel *_volName[1 + MP_MAX_EXTRA];
     MPLabel *_volAvail[1 + MP_MAX_EXTRA];
@@ -884,10 +885,30 @@ static MPLabel *MPAdd(NSView *parent, MPLabel *l, NSRect f) {
     diskIcon.frame = NSMakeRect(11, 11, 14, 14);
     [_storageCard addSubview:diskIcon];
     MPLabel *stT = MPAdd(_storageCard, MPMakeLabel(MPFont(11.5, NSFontWeightSemibold), MPWhite(0.88), NSTextAlignmentLeft),
-                         NSMakeRect(30, 10, 80, 16));
+                         NSMakeRect(30, 10, 56, 16));
     stT.stringValue = @"存储空间";
+
+    _aiScanBtn = [[MPGlassCard alloc] initWithRadius:8.5];
+    _aiScanBtn.interactive = YES;
+    _aiScanBtn.fillColor = MPRGB(0.16, 0.80, 0.92, 0.16);
+    _aiScanBtn.hoverFillColor = MPRGB(0.16, 0.80, 0.92, 0.30);
+    _aiScanBtn.borderColor = MPRGB(0.32, 0.88, 0.98, 0.48);
+    _aiScanBtn.borderWidth = 0.7;
+    [_aiScanBtn refreshStyle];
+    _aiScanBtn.frame = NSMakeRect(86, 9, 62, 17);
+    _aiScanBtn.toolTip = @"用 Gemini AI 智能扫盘，分辨可清理缓存与核心保护目录";
+    MPLabel *scanLbl = MPAdd(_aiScanBtn, MPMakeLabel(MPFont(9.5, NSFontWeightSemibold), MPRGB(0.62, 0.94, 1.0, 1), NSTextAlignmentCenter),
+                             NSMakeRect(2, 2, 58, 13));
+    scanLbl.stringValue = @"✦ AI 扫盘";
+    _aiScanBtn.textLabel = scanLbl;
+    _aiScanBtn.onClick = ^{
+        MPDashboardView *s = weakSelf;
+        if (s && s.onOpenDiskScanner) s.onOpenDiskScanner(@"/");
+    };
+    [_storageCard addSubview:_aiScanBtn];
+
     _storageCount = MPAdd(_storageCard, MPMakeLabel(MPFont(9.5, NSFontWeightRegular), MPWhite(0.42), NSTextAlignmentRight),
-                          NSMakeRect(120, 12, MP_INNER - 11 - 120, 13));
+                          NSMakeRect(152, 12, MP_INNER - 11 - 152, 13));
     const CGFloat rowW = MP_INNER - 22;
     for (int i = 0; i < 1 + MP_MAX_EXTRA; i++) {
         MPGlassCard *row = [[MPGlassCard alloc] initWithRadius:6];

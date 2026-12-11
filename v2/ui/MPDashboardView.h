@@ -32,6 +32,8 @@ extern const CGFloat MPDashboardWidgetWidth;
 @property (nonatomic, copy, nullable) void (^onQuit)(void);
 /* v2.1: AI quota card refresh button. */
 @property (nonatomic, copy, nullable) void (^onRefreshAIQuota)(void);
+/* v2.2: Storage card "AI 扫盘" trigger. */
+@property (nonatomic, copy, nullable) void (^onOpenDiskScanner)(NSString * _Nullable volumePath);
 
 - (instancetype)initWithHostMode:(MPDashboardHostMode)hostMode settings:(MPSettings *)settings;
 

@@ -60,6 +60,12 @@ else
     echo "    警告: 未找到 AppIcon.icns" >&2
 fi
 
+if [ -f "scanner/smart_disk_scan.py" ]; then
+    cp -f "scanner/smart_disk_scan.py" "$APP/Contents/Resources/smart_disk_scan.py"
+    chmod +x "$APP/Contents/Resources/smart_disk_scan.py"
+    echo "    扫盘引擎: scanner/smart_disk_scan.py"
+fi
+
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -82,9 +88,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1.0</string>
+    <string>2.2.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
