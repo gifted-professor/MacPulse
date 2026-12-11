@@ -1,7 +1,7 @@
 # MacPulse v2.0 — 1000× Performance & Zero-Bloat Optimization Charter
 
 **Start Timestamp**: 2026-12-09 23:28 CST  
-**Workspace**: `/Volumes/SN580X/coding/电脑问题/MacPulse`  
+**Workspace**: `/Volumes/SN580X/coding/05-本机服务与工具/电脑组件` (migrated from `/Volumes/SN580X/coding/电脑问题/MacPulse`, symlink preserved)  
 **Safety Policy**: **STRICT ZERO-DELETION** — All v1 source files (`Sources/`) and v1 binary (`archive/MacPulse-v1.app`) are preserved untouched. All v2 engineering lives cleanly in `v2/`, `docs/`, and `benchmarks/`.
 
 ---
