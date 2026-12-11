@@ -60,10 +60,11 @@ else
     echo "    警告: 未找到 AppIcon.icns" >&2
 fi
 
-if [ -f "scanner/smart_disk_scan.py" ]; then
-    cp -f "scanner/smart_disk_scan.py" "$APP/Contents/Resources/smart_disk_scan.py"
-    chmod +x "$APP/Contents/Resources/smart_disk_scan.py"
-    echo "    扫盘引擎: scanner/smart_disk_scan.py"
+if [ -d "scanner" ]; then
+    mkdir -p "$APP/Contents/Resources/scanner"
+    cp -f scanner/*.py "$APP/Contents/Resources/scanner/"
+    chmod +x "$APP/Contents/Resources/scanner/"*.py
+    echo "    扫盘引擎: scanner/*.py (v3.0 Agentic)"
 fi
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -88,9 +89,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.2.0</string>
+    <string>3.0.0</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

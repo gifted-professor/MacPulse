@@ -1,6 +1,6 @@
-# MacPulse v2.2 — 极速零膨胀原生 macOS 桌面系统监控 + Gemini AI 智能扫盘
+# MacPulse v3.0 — 极速原生 macOS 系统监控 + Gemini Agentic 智能扫盘驾驶舱
 
-受 CleanMyMac 顶部面板启发，v2 系列彻底重构为 **纯 C11 零分配遥测核心 + 纯 Objective-C AppKit / GPU CoreAnimation 界面**（零 SwiftUI、零 Combine、零 AttributeGraph、零 Metal 离屏着色器、零常驻子进程），v2.1 新增 **Claude & Codex 实时 AI 额度卡片**，v2.2 新增 **Gemini AI 智能扫盘**（APFS 真实物理占用 + LaunchAgent/软链/运行进程硬护栏 + 单目录深入透视 + 追问对话），二进制仅 **312 KB**，扫盘窗口关闭即释放内存，常驻极度轻量。
+受 CleanMyMac 顶部面板启发，核心架构为 **纯 C11 零分配遥测核心 + 纯 Objective-C AppKit / GPU CoreAnimation 界面**（零 SwiftUI、零 Combine、零 AttributeGraph、零 Metal 离屏着色器、零常驻子进程），集成了 **Claude & Codex 实时 AI 额度** 与经 Gemini 4 Carbon 评审重构的 **v3.0 Agentic 智能扫盘驾驶舱**（100% APFS 闭环账本、多轮只读侦察 Agent 黑盒外科拆解、治本处方与 SHA-256 校验安全搬移外接盘），二进制仅 **376 KB**，扫盘窗口关闭即释放内存。
 
 ## 核心性能跃迁（v2.0/v2.1 相对 v1.0，Apple M5 Pro / macOS 27.2 实测）
 - **磁盘空间读取**：`16,448 µs` → **`2.55 µs`**（提速 **6,461×**，纯 C `statfs` + 事件驱动挂载监听）
