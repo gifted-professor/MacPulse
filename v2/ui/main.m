@@ -133,9 +133,11 @@ static void mp_power_source_changed(void *context) {
     uint64_t _lastPurgeNs;
     BOOL _purgeInFlight;
     BOOL _widgetWasVisible;
+    uint64_t _lastVisibleNs;
 
     dispatch_queue_t _procQueue;
     dispatch_source_t _procTimer;
+    uint64_t _procGeneration;
 
     CFRunLoopSourceRef _powerSource;
 
@@ -176,10 +178,10 @@ static void mp_power_source_changed(void *context) {
         _powerSource = IOPSNotificationCreateRunLoopSource(mp_power_source_changed, NULL);
         if (_powerSource) CFRunLoopAddSource(CFRunLoopGetMain(), _powerSource, kCFRunLoopDefaultMode);
     }
-    mp_tick(&g_engine, MP_SAMPLE_FULL);
+    /* mp_engine_init already captured the initial full snapshot. */
     uint64_t now = mp_now_ns();
     _lastVolumeNs = now;
-    _lastNicNs = now;
+    _lastNicNs = _lastVisibleNs = now;
 
     [self setupObservers];
     [self setupWidget];
@@ -213,7 +215,7 @@ static void mp_power_source_changed(void *context) {
     /* 600 ms: first live AI quota refresh, fully off the main thread. */
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         MPAppDelegate *s = weakSelf; if (!s) return;
-        if (s->_settings.showAIQuota) [s->_quota refreshIfStale:NO];
+        if (s->_settings.showAIQuota && (s->_widget.isActuallyVisible || [s popoverVisible])) [s->_quota refreshIfStale:NO];
         [s updateQuotaTimer];
     });
     /* 1.5 s: AppKit / CoreServices init + warm-up done -> reclaim fragmentation. */
@@ -255,6 +257,7 @@ static void mp_power_source_changed(void *context) {
                                                        queue:main
                                                   usingBlock:^(NSNotification *note) {
         mp_set_thermal_state(&g_engine, (mp_thermal_t)[NSProcessInfo processInfo].thermalState);
+        [weakSelf updateStatusItem];
         [weakSelf pushToVisibleViewsAnimated:NO];
     }];
 
@@ -263,10 +266,22 @@ static void mp_power_source_changed(void *context) {
         MPAppDelegate *s = weakSelf; if (!s) return;
         mp_tick(&g_engine, MP_SAMPLE_MOUNTLIST | MP_SAMPLE_VOLUMES);
         s->_lastVolumeNs = mp_now_ns();
+        [s updateStatusItem];
         [s pushToVisibleViewsAnimated:NO];
     };
     [wsc addObserverForName:NSWorkspaceDidMountNotification object:nil queue:main usingBlock:mountBlock];
     [wsc addObserverForName:NSWorkspaceDidUnmountNotification object:nil queue:main usingBlock:mountBlock];
+    [wsc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:main usingBlock:^(NSNotification *note) {
+        /* Allow network interfaces to settle before taking a fresh sample. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MPAppDelegate *s = weakSelf; if (!s || !s->_engineReady) return;
+            mp_reset_rates(&g_engine, MP_SAMPLE_STEADY);
+            mp_tick(&g_engine, MP_SAMPLE_FULL | MP_SAMPLE_NICLIST | MP_SAMPLE_MOUNTLIST);
+            s->_lastVolumeNs = s->_lastNicNs = mp_now_ns();
+            [s updateStatusItem];
+            [s pushToVisibleViewsAnimated:NO];
+        });
+    }];
 
     [[NSNotificationCenter defaultCenter] addObserverForName:MPSettingsDidChangeNotification
                                                       object:nil
@@ -281,7 +296,7 @@ static void mp_power_source_changed(void *context) {
      * its onVisibilityChange callback re-evaluates the proc sampler. */
     if ([key isEqualToString:@"refreshInterval"]) [self startTimer];
     if ([key isEqualToString:@"showAIQuota"]) {
-        if (_settings.showAIQuota) [_quota refreshIfStale:NO];
+        if (_settings.showAIQuota && (_widget.isActuallyVisible || [self popoverVisible])) [_quota refreshIfStale:NO];
         [self updateQuotaTimer];
     }
     _prevTitle[0] = '\x01'; /* force menu bar title re-evaluation */
@@ -370,13 +385,20 @@ static void mp_power_source_changed(void *context) {
     BOOL popoverVisible = [self popoverVisible];
 
     if (!widgetVisible && !popoverVisible) {
-        /* Hidden / occluded: cheapest possible path. */
-        mp_tick(&g_engine, MP_SAMPLE_CPU_MEM);
+        /* The menu icon still reflects system volume health while hidden. */
+        uint64_t now = mp_now_ns();
+        uint32_t flags = MP_SAMPLE_CPU_MEM;
+        if (now - _lastVolumeNs >= 60 * MP_NS_PER_SEC) {
+            flags |= MP_SAMPLE_VOLUMES;
+            _lastVolumeNs = now;
+        }
+        mp_tick(&g_engine, flags);
         [self updateStatusItem];
         return;
     }
 
     uint64_t now = mp_now_ns();
+    _lastVisibleNs = now;
     uint32_t flags = MP_SAMPLE_STEADY;
     if (now - _lastVolumeNs >= MP_VOLUME_PERIOD_NS) { flags |= MP_SAMPLE_VOLUMES; _lastVolumeNs = now; }
     if (now - _lastNicNs >= MP_NICLIST_PERIOD_NS) { flags |= MP_SAMPLE_NICLIST; _lastNicNs = now; }
@@ -388,10 +410,20 @@ static void mp_power_source_changed(void *context) {
     [self maybeRefreshPurgeable:now];
 }
 
+- (void)sampleOnReveal:(uint64_t)now {
+    uint32_t flags = MP_SAMPLE_FULL;
+    if (now - _lastVisibleNs >= MP_NICLIST_PERIOD_NS) {
+        mp_reset_rates(&g_engine, MP_SAMPLE_NETWORK);
+        flags |= MP_SAMPLE_NICLIST;
+        _lastNicNs = now;
+    }
+    _lastVisibleNs = _lastVolumeNs = now;
+    mp_tick(&g_engine, flags);
+}
+
 - (void)refreshNowAnimated:(BOOL)animated {
     uint64_t now = mp_now_ns();
-    mp_tick(&g_engine, MP_SAMPLE_STEADY | MP_SAMPLE_VOLUMES);
-    _lastVolumeNs = now;
+    [self sampleOnReveal:now];
     [self updateStatusItem];
     [self pushToVisibleViewsAnimated:animated];
     [self maybeRefreshPurgeable:now];
@@ -427,7 +459,7 @@ static void mp_power_source_changed(void *context) {
         __weak __typeof__(self) weakSelf = self;
         dispatch_source_set_event_handler(_quotaTimer, ^{
             MPAppDelegate *s = weakSelf; if (!s) return;
-            if (s->_settings.showAIQuota) [s->_quota refreshIfStale:NO];
+            if (s->_settings.showAIQuota && (s->_widget.isActuallyVisible || [s popoverVisible])) [s->_quota refreshIfStale:NO];
         });
         dispatch_source_set_timer(_quotaTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)iv), iv, iv / 10);
         dispatch_resume(_quotaTimer);
@@ -447,14 +479,14 @@ static void mp_power_source_changed(void *context) {
  * applied to the widget dashboard immediately (even if occluded). */
 - (void)refreshPurgeable:(uint64_t)now initial:(BOOL)initial {
     if (_purgeInFlight) return;
-    if (!initial && _lastPurgeNs != 0 && now - _lastPurgeNs < MP_PURGE_PERIOD_NS) return;
+    if (_lastPurgeNs != 0 && now - _lastPurgeNs < MP_PURGE_PERIOD_NS) return;
     _purgeInFlight = YES;
     _lastPurgeNs = now;
     __weak __typeof__(self) weakSelf = self;
     dispatch_queue_t q = initial ? dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0)
                                  : dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
     dispatch_async(q, ^{
-        int64_t purgeable = 0;
+        int64_t purgeable = -1;
         @autoreleasepool {
             NSURL *url = [NSURL fileURLWithPath:@"/" isDirectory:YES];
             NSDictionary *vals = [url resourceValuesForKeys:@[ NSURLVolumeAvailableCapacityForImportantUsageKey,
@@ -462,16 +494,18 @@ static void mp_power_source_changed(void *context) {
                                                       error:NULL];
             long long important = [vals[NSURLVolumeAvailableCapacityForImportantUsageKey] longLongValue];
             long long avail = [vals[NSURLVolumeAvailableCapacityKey] longLongValue];
-            if (important > avail && avail > 0) purgeable = (int64_t)(important - avail);
+            if ([vals[NSURLVolumeAvailableCapacityForImportantUsageKey] isKindOfClass:NSNumber.class] &&
+                [vals[NSURLVolumeAvailableCapacityKey] isKindOfClass:NSNumber.class] && avail >= 0)
+                purgeable = important > avail ? (int64_t)(important - avail) : 0;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             MPAppDelegate *s = weakSelf; if (!s) return;
             s->_purgeInFlight = NO;
-            if (!s->_engineReady) return;
-            mp_set_volume_purgeable(&g_engine, "/", purgeable);
-            if (initial) {
-                [s->_widget.dashboardView updateWithEngine:&g_engine animated:NO];
-                if ([s popoverVisible]) [s->_popoverView updateWithEngine:&g_engine animated:NO];
+            if (!s->_engineReady || purgeable < 0) return;
+            const mp_volume_t *root = mp_system_volume(&g_engine);
+            if (root && root->purgeable_bytes != purgeable) {
+                mp_set_volume_purgeable(&g_engine, "/", purgeable);
+                [s pushToVisibleViewsAnimated:NO];
             }
         });
     });
@@ -499,16 +533,16 @@ static void mp_power_source_changed(void *context) {
         if (g_proc_engine) return;
         g_proc_engine = calloc(1, sizeof(mp_engine_t));
         if (!g_proc_engine) return;
-        mp_engine_init(g_proc_engine);
         mp_tick(g_proc_engine, MP_SAMPLE_PROCS); /* prime per-pid CPU baselines */
     });
 
     __weak __typeof__(self) weakSelf = self;
+    uint64_t generation = ++_procGeneration;
     _procTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _procQueue);
     dispatch_source_set_event_handler(_procTimer, ^{
         mp_engine_t *e = g_proc_engine;
         if (!e) return;
-        mp_tick(e, MP_SAMPLE_PROCS);
+        if (!(mp_tick(e, MP_SAMPLE_PROCS) & MP_SAMPLE_PROCS)) return;
         mp_proc_snapshot_t snap;
         memset(&snap, 0, sizeof snap);
         snap.cpu_count = e->top_cpu_count > MP_TOP_PROCS ? MP_TOP_PROCS : e->top_cpu_count;
@@ -516,8 +550,8 @@ static void mp_power_source_changed(void *context) {
         memcpy(snap.cpu, e->top_cpu, sizeof(mp_proc_t) * snap.cpu_count);
         memcpy(snap.mem, e->top_mem, sizeof(mp_proc_t) * snap.mem_count);
         dispatch_async(dispatch_get_main_queue(), ^{
-            mp_proc_snapshot_t local = snap;
-            [weakSelf deliverProcs:&local];
+            MPAppDelegate *s = weakSelf;
+            if (s && generation == s->_procGeneration) [s deliverProcs:&snap];
         });
     });
     /* First sample ~0.8 s after priming so per-process CPU deltas are real. */
@@ -582,9 +616,7 @@ static void mp_power_source_changed(void *context) {
     NSStatusBarButton *button = _statusItem.button;
     if (!button) return;
 
-    mp_health_t h;
-    mp_compute_health(&g_engine, &h);
-    int lvl = (int)h.level;
+    int lvl = (int)mp_health_level(&g_engine);
     if (lvl < 0 || lvl > 2) lvl = 0;
     if (lvl != _prevStatusLevel) {
         _prevStatusLevel = lvl;
@@ -662,8 +694,7 @@ static void mp_power_source_changed(void *context) {
     _popover = pop;
     _popoverView = dv;
 
-    mp_tick(&g_engine, MP_SAMPLE_STEADY | MP_SAMPLE_VOLUMES);
-    _lastVolumeNs = mp_now_ns();
+    [self sampleOnReveal:mp_now_ns()];
     [dv updateAIQuota:_quota.quota animated:NO];
     [dv updateWithEngine:&g_engine animated:NO];
     pop.contentSize = NSMakeSize(MPDashboardWidgetWidth, ceil(dv.idealHeight));

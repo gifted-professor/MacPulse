@@ -94,11 +94,12 @@ static void mp_copy_utf8(char *dst, size_t cap, const char *src, size_t n) {
 
 __attribute__((format(printf, 3, 4)))
 static int mp_snprintf(char *buf, size_t cap, const char *fmt, ...) {
-    if (buf == NULL || cap == 0) return 0;
+    if (!buf) cap = 0;
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, cap, fmt, ap);
     va_end(ap);
+    if (!cap) return n;
     if (n < 0) {
         buf[0] = '\0';
         return n;
@@ -197,20 +198,6 @@ int mp_engine_init(mp_engine_t *e) {
         mp_copy_utf8(e->cpu.chip_name, sizeof(e->cpu.chip_name), brand, sizeof(brand));
     }
 
-    {
-        int mib[2] = { CTL_KERN, KERN_BOOTTIME };
-        struct timeval tv;
-        size_t sz = sizeof(tv);
-        memset(&tv, 0, sizeof(tv));
-        if (sysctl(mib, 2, &tv, &sz, NULL, 0) == 0 && tv.tv_sec > 0) {
-            e->boot_time_sec = (int64_t)tv.tv_sec;
-        } else {
-            /* Fallback: derive boot time from the monotonic (sleep-inclusive) clock. */
-            e->boot_time_sec = (int64_t)time(NULL) - (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000000ull);
-            rc = -1;
-        }
-    }
-
     (void)mp_resolve_mib("vm.swapusage", e->mib_swap, &e->mib_swap_len);
     (void)mp_resolve_mib("kern.memorystatus_vm_pressure_level", e->mib_pressure, &e->mib_pressure_len);
     (void)mp_resolve_mib("kern.memorystatus_level", e->mib_mem_level, &e->mib_mem_level_len);
@@ -245,21 +232,19 @@ void mp_engine_destroy(mp_engine_t *e) {
 /* ======================================================================== */
 
 static bool mp_sample_cpu(mp_engine_t *e) {
+    uint64_t now = mp_now_ns();
+    if (e->cpu_primed && now - e->cpu_last_ns < MP_MIN_RATE_INTERVAL_NS) return true;
     host_cpu_load_info_data_t info;
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
     if (host_statistics(e->host_port, HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS) {
         return false;
     }
-    uint64_t now = mp_now_ns();
 
     if (!e->cpu_primed) {
         for (int i = 0; i < CPU_STATE_MAX; i++) e->prev_cpu_ticks[i] = (uint32_t)info.cpu_ticks[i];
         e->cpu_last_ns = now;
         e->cpu_primed = true;
         return true;
-    }
-    if (now - e->cpu_last_ns < MP_MIN_RATE_INTERVAL_NS) {
-        return true; /* too soon for a meaningful delta: keep baseline */
     }
 
     /* natural_t counters wrap; unsigned 32-bit subtraction handles it. */
@@ -280,6 +265,7 @@ static bool mp_sample_cpu(mp_engine_t *e) {
         e->cpu.system_pct = (float)s;
         e->cpu.total_pct = (float)t;
         e->cpu.idle_pct = (float)(100.0 - t);
+        e->cpu.history_version++;
         mp_ring_push(e->cpu.history, MP_CPU_HIST_LEN, &e->cpu.hist_head, &e->cpu.hist_count, (float)t);
     }
 
@@ -298,8 +284,7 @@ static void mp_sample_load_uptime(mp_engine_t *e) {
         e->cpu.load_5m = (double)la.ldavg[1] / fs;
         e->cpu.load_15m = (double)la.ldavg[2] / fs;
     }
-    int64_t up = (int64_t)time(NULL) - e->boot_time_sec;
-    e->uptime_sec = up > 0 ? up : 0;
+    e->uptime_sec = (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000000ull);
 }
 
 static bool mp_sample_memory(mp_engine_t *e) {
@@ -319,7 +304,8 @@ static bool mp_sample_memory(mp_engine_t *e) {
     m->wired_bytes = (uint64_t)vm.wire_count * ps;
     m->compressed_bytes = (uint64_t)vm.compressor_page_count * ps;
     m->cached_bytes = ((uint64_t)vm.external_page_count + purgeable) * ps;
-    m->free_bytes = ((uint64_t)vm.free_count + (uint64_t)vm.speculative_count) * ps;
+    /* mach/vm_statistics.h: free_count already includes speculative_count. */
+    m->free_bytes = (uint64_t)vm.free_count * ps;
     uint64_t used = m->app_bytes + m->wired_bytes + m->compressed_bytes;
     m->used_bytes = used < total ? used : total;
     m->used_pct = total > 0 ? mp_clampf((float)((double)m->used_bytes * 100.0 / (double)total), 0.0f, 100.0f) : 0.0f;
@@ -356,7 +342,7 @@ static bool mp_sample_memory(mp_engine_t *e) {
 static bool mp_read_ifmib(uint32_t index, struct ifmibdata *out) {
     int mib[6] = { CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA, (int)index, IFDATA_GENERAL };
     size_t sz = sizeof(*out);
-    return sysctl(mib, 6, out, &sz, NULL, 0) == 0;
+    return sysctl(mib, 6, out, &sz, NULL, 0) == 0 && sz == sizeof(*out);
 }
 
 static inline bool mp_ifmib_is_up_en(const struct ifmibdata *d) {
@@ -437,12 +423,18 @@ static bool mp_sample_network(mp_engine_t *e, uint64_t *last_scan_ns) {
         if (e->nic_count == 0) {
             e->net.rx_bps = 0;
             e->net.tx_bps = 0;
-            e->net_last_ns = now;
+            if (e->net_primed && now - e->net_last_ns >= MP_MIN_RATE_INTERVAL_NS) {
+                e->net.history_version++;
+                e->net.tx_history[e->net.hist_head] = 0;
+                mp_ring_push(e->net.rx_history, MP_NET_HIST_LEN, &e->net.hist_head, &e->net.hist_count, 0);
+            }
+            if (!e->net_primed || now - e->net_last_ns >= MP_MIN_RATE_INTERVAL_NS) e->net_last_ns = now;
             e->net_primed = true;
             return true;
         }
     }
 
+    if (e->net_primed && now - e->net_last_ns < MP_MIN_RATE_INTERVAL_NS) return true;
     uint64_t cur_rx[MP_MAX_NICS];
     uint64_t cur_tx[MP_MAX_NICS];
     bool ok[MP_MAX_NICS];
@@ -469,7 +461,7 @@ static bool mp_sample_network(mp_engine_t *e, uint64_t *last_scan_ns) {
         }
         e->net_last_ns = now;
         e->net_primed = true;
-    } else if (now - e->net_last_ns >= MP_MIN_RATE_INTERVAL_NS) {
+    } else {
         uint64_t rx = 0, tx = 0;
         for (uint32_t i = 0; i < e->nic_count; i++) {
             if (!ok[i]) continue;
@@ -483,6 +475,7 @@ static bool mp_sample_network(mp_engine_t *e, uint64_t *last_scan_ns) {
         e->net.rx_bps = (double)rx / dt;
         e->net.tx_bps = (double)tx / dt;
         e->net_last_ns = now;
+        e->net.history_version++;
         mp_ring_push(e->net.rx_history, MP_NET_HIST_LEN, &e->net.hist_head, &e->net.hist_count, (float)e->net.rx_bps);
         /* tx shares head/count with rx: write at the slot rx just used. */
         uint8_t slot = (uint8_t)((e->net.hist_head + MP_NET_HIST_LEN - 1u) % MP_NET_HIST_LEN);
@@ -516,6 +509,7 @@ static mp_health_level_t mp_volume_status(bool is_root, int64_t avail, float use
 static void mp_volume_set_sizes(mp_volume_t *v, int64_t total, int64_t avail) {
     if (total < 0) total = 0;
     if (avail < 0) avail = 0;
+    if (avail > total) avail = total;
     v->total_bytes = total;
     v->available_bytes = avail;
     int64_t used = total - avail;
@@ -568,7 +562,7 @@ static bool mp_read_volattrs(const char *path, char *name, size_t name_cap, int6
     (void)vfree;
 
     name[0] = '\0';
-    if (ref.attr_dataoffset >= 0 && ref.attr_length > 0) {
+    if (ref.attr_dataoffset >= 0 && (size_t)ref.attr_dataoffset < (size_t)(end - ref_base) && ref.attr_length > 0) {
         const unsigned char *s = ref_base + ref.attr_dataoffset;
         if (s >= ref_base && s < end) {
             size_t maxlen = (size_t)(end - s);
@@ -758,6 +752,10 @@ static void mp_proc_resolve_name(pid_t pid, char *dst, size_t cap) {
 }
 
 static bool mp_sample_procs(mp_engine_t *e) {
+    if (!e->timebase.denom || !e->timebase.numer) {
+        if (mach_timebase_info(&e->timebase) != KERN_SUCCESS ||
+            !e->timebase.denom || !e->timebase.numer) return false;
+    }
     int bytes = proc_listpids(PROC_UID_ONLY, (uint32_t)getuid(), e->pid_buf, (int)sizeof(e->pid_buf));
     if (bytes <= 0) return false;
     int npids = bytes / (int)sizeof(pid_t);
@@ -785,7 +783,6 @@ static bool mp_sample_procs(mp_engine_t *e) {
         if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &pti, (int)sizeof(pti)) != (int)sizeof(pti)) {
             continue; /* exited, zombie, or not permitted */
         }
-        scanned++;
         uint64_t tot = pti.pti_total_user + pti.pti_total_system;
 
         /* Lookup / insert (table only holds current+previous gen entries). */
@@ -799,19 +796,18 @@ static bool mp_sample_procs(mp_engine_t *e) {
 
         float cpu = 0.0f;
         if (slot != NULL) {
-            if (slot->gen != 0 && slot->pid == pid && prev != 0 && slot->gen == prev &&
+            if (slot->gen == gen) continue;
+            if (prev != 0 && slot->gen == prev &&
                 dt_ns > 0 && tot >= slot->last_cpu) {
                 double delta_ns = (double)(tot - slot->last_cpu) * tick_to_ns;
                 cpu = (float)(100.0 * delta_ns / (double)dt_ns);
             }
-            /* gen == current means a duplicate pid in the list: keep first. */
-            if (slot->gen != gen) {
-                slot->pid = pid;
-                slot->gen = gen;
-                slot->last_cpu = tot;
-            }
+            slot->pid = pid;
+            slot->gen = gen;
+            slot->last_cpu = tot;
         }
 
+        scanned++;
         mp_cand_t c = { pid, cpu, pti.pti_resident_size };
         mp_top_insert(top_c, &nc, &c, false);
         mp_top_insert(top_m, &nm, &c, true);
@@ -895,6 +891,15 @@ uint32_t mp_tick(mp_engine_t *e, uint32_t flags) {
 /* Event-driven setters                                                      */
 /* ======================================================================== */
 
+void mp_reset_rates(mp_engine_t *e, uint32_t flags) {
+    if (!e) return;
+    if (flags & MP_SAMPLE_CPU_MEM) e->cpu_primed = false;
+    if (flags & MP_SAMPLE_NETWORK) {
+        e->net_primed = false;
+        e->net.rx_bps = e->net.tx_bps = 0;
+    }
+}
+
 void mp_set_thermal_state(mp_engine_t *e, mp_thermal_t state) {
     if (e == NULL) return;
     if ((int)state < (int)MP_THERMAL_NOMINAL) state = MP_THERMAL_NOMINAL;
@@ -940,100 +945,83 @@ const mp_volume_t *mp_system_volume(const mp_engine_t *e) {
 /* Health                                                                    */
 /* ======================================================================== */
 
-void mp_compute_health(const mp_engine_t *e, mp_health_t *out) {
-    if (out == NULL) return;
-    memset(out, 0, sizeof(*out));
-    if (e == NULL) {
-        out->level = MP_HEALTH_GOOD;
-        return;
-    }
-    /* v1 collects issues in order and picks the first one with the highest
-     * level; equivalently, only a strictly higher level may replace a winner. */
-    int best = -1;
-    char a[48], b[48];
-
+/* Highest severity wins. On ties the order is disk, RAM, CPU, thermal.
+ * The menu bar only needs the level. Format a single winning issue on demand. */
+static mp_health_level_t mp_evaluate_health(const mp_engine_t *e, mp_health_t *out) {
+    if (!e) return MP_HEALTH_GOOD;
     const mp_volume_t *root = mp_system_volume(e);
-    if (root != NULL && root->status != MP_HEALTH_GOOD) {
-        mp_fmt_disk_bytes(root->available_bytes, a, sizeof(a));
-        best = (int)root->status;
-        out->level = root->status;
-        if (root->status == MP_HEALTH_CRITICAL) {
-            mp_snprintf(out->title, sizeof(out->title), "%s", "主盘空间不足");
-            mp_snprintf(out->detail, sizeof(out->detail), "%s 仅剩 %s", root->name, a);
-        } else {
-            mp_snprintf(out->title, sizeof(out->title), "%s", "主盘空间偏紧");
-            mp_snprintf(out->detail, sizeof(out->detail), "%s 可用 %s", root->name, a);
-        }
-    }
-
     const mp_memory_t *m = &e->mem;
-    double mem_pct = m->total_bytes > 0 ? (double)m->used_bytes * 100.0 / (double)m->total_bytes : 0.0;
-    if (mem_pct > 100.0) mem_pct = 100.0;
-    if (m->pressure == MP_PRESSURE_CRITICAL) {
-        if (best < (int)MP_HEALTH_CRITICAL) {
-            best = (int)MP_HEALTH_CRITICAL;
-            out->level = MP_HEALTH_CRITICAL;
-            mp_snprintf(out->title, sizeof(out->title), "%s", "内存非常紧张");
+    double mem_pct = m->total_bytes ? fmin(100.0, (double)m->used_bytes * 100.0 / m->total_bytes) : 0;
+    const double cpu = e->cpu.total_pct;
+    bool mem_high = m->pressure == MP_PRESSURE_WARNING || mem_pct >= 85;
+    bool swap_high = m->swap_used_bytes >= 12ull * 1024 * 1024 * 1024;
+    enum { OK, DISK, RAM, SWAP, CPU, TEMP } issue = OK;
+    mp_health_level_t level = MP_HEALTH_CRITICAL;
+    if (root && root->status == MP_HEALTH_CRITICAL) issue = DISK;
+    else if (m->pressure == MP_PRESSURE_CRITICAL) issue = RAM;
+    else if (cpu >= 88) issue = CPU;
+    else if (e->thermal == MP_THERMAL_CRITICAL) issue = TEMP;
+    else {
+        level = MP_HEALTH_CAUTION;
+        if (root && root->status == MP_HEALTH_CAUTION) issue = DISK;
+        else if (mem_high) issue = RAM;
+        else if (swap_high) issue = SWAP;
+        else if (cpu >= 70) issue = CPU;
+        else if (e->thermal == MP_THERMAL_SERIOUS) issue = TEMP;
+        else level = MP_HEALTH_GOOD;
+    }
+    if (!out) return level;
+    bool critical = level == MP_HEALTH_CRITICAL;
+    const char *title = NULL;
+    char a[48], b[48];
+    switch (issue) {
+    case DISK:
+        title = critical ? "主盘空间不足" : "主盘空间偏紧";
+        mp_fmt_disk_bytes(root->available_bytes, a, sizeof(a));
+        mp_snprintf(out->detail, sizeof(out->detail), "%s %s %s", root->name, critical ? "仅剩" : "可用", a);
+        break;
+    case RAM:
+        title = critical ? "内存非常紧张" : "内存占用偏高";
+        if (critical) {
             mp_snprintf(out->detail, sizeof(out->detail), "已用 %ld%%，建议关闭空闲应用", lround(mem_pct));
-        }
-    } else if (m->pressure == MP_PRESSURE_WARNING || mem_pct >= 85.0) {
-        if (best < (int)MP_HEALTH_CAUTION) {
-            best = (int)MP_HEALTH_CAUTION;
-            out->level = MP_HEALTH_CAUTION;
+        } else {
             mp_fmt_mem_gb(m->used_bytes, false, a, sizeof(a));
             mp_fmt_mem_gb(m->compressed_bytes, false, b, sizeof(b));
-            mp_snprintf(out->title, sizeof(out->title), "%s", "内存占用偏高");
             mp_snprintf(out->detail, sizeof(out->detail), "已用 %s，压缩 %s", a, b);
         }
-    } else if (m->swap_used_bytes >= 12ull * 1024ull * 1024ull * 1024ull) {
-        if (best < (int)MP_HEALTH_CAUTION) {
-            best = (int)MP_HEALTH_CAUTION;
-            out->level = MP_HEALTH_CAUTION;
-            mp_fmt_mem_gb(m->swap_used_bytes, false, a, sizeof(a));
-            mp_snprintf(out->title, sizeof(out->title), "%s", "Swap 交换偏高");
-            mp_snprintf(out->detail, sizeof(out->detail), "当前 Swap %s", a);
-        }
-    }
-
-    double cpu = (double)e->cpu.total_pct;
-    if (cpu >= 88.0) {
-        if (best < (int)MP_HEALTH_CRITICAL) {
-            best = (int)MP_HEALTH_CRITICAL;
-            out->level = MP_HEALTH_CRITICAL;
-            mp_snprintf(out->title, sizeof(out->title), "%s", "CPU 满载运行");
-            mp_snprintf(out->detail, sizeof(out->detail), "占用 %ld%%，负载 %.1f", lround(cpu), e->cpu.load_1m);
-        }
-    } else if (cpu >= 70.0) {
-        if (best < (int)MP_HEALTH_CAUTION) {
-            best = (int)MP_HEALTH_CAUTION;
-            out->level = MP_HEALTH_CAUTION;
-            mp_snprintf(out->title, sizeof(out->title), "%s", "CPU 负载较高");
-            mp_snprintf(out->detail, sizeof(out->detail), "占用 %ld%%，负载 %.1f", lround(cpu), e->cpu.load_1m);
-        }
-    }
-
-    if (e->thermal == MP_THERMAL_CRITICAL) {
-        if (best < (int)MP_HEALTH_CRITICAL) {
-            best = (int)MP_HEALTH_CRITICAL;
-            out->level = MP_HEALTH_CRITICAL;
-            mp_snprintf(out->title, sizeof(out->title), "%s", "设备温度过高");
-            mp_snprintf(out->detail, sizeof(out->detail), "%s", "系统可能正在降频");
-        }
-    } else if (e->thermal == MP_THERMAL_SERIOUS) {
-        if (best < (int)MP_HEALTH_CAUTION) {
-            best = (int)MP_HEALTH_CAUTION;
-            out->level = MP_HEALTH_CAUTION;
-            mp_snprintf(out->title, sizeof(out->title), "%s", "设备温度偏高");
-            mp_snprintf(out->detail, sizeof(out->detail), "%s", "高负载散热中");
-        }
-    }
-
-    if (best < 0) {
-        out->level = MP_HEALTH_GOOD;
+        break;
+    case SWAP:
+        title = "Swap 交换偏高";
+        mp_fmt_mem_gb(m->swap_used_bytes, false, a, sizeof(a));
+        mp_snprintf(out->detail, sizeof(out->detail), "当前 Swap %s", a);
+        break;
+    case CPU:
+        title = critical ? "CPU 满载运行" : "CPU 负载较高";
+        mp_snprintf(out->detail, sizeof(out->detail), "占用 %ld%%，负载 %.1f", lround(cpu), e->cpu.load_1m);
+        break;
+    case TEMP:
+        title = critical ? "设备温度过高" : "设备温度偏高";
+        mp_copy_utf8(out->detail, sizeof(out->detail), critical ? "系统可能正在降频" : "高负载散热中", SIZE_MAX);
+        break;
+    case OK:
+        title = "运行流畅";
         mp_fmt_uptime(e->uptime_sec, a, sizeof(a));
-        mp_snprintf(out->title, sizeof(out->title), "%s", "运行流畅");
         mp_snprintf(out->detail, sizeof(out->detail), "%s · 已运行 %s", e->cpu.chip_name, a);
+        break;
     }
+    mp_copy_utf8(out->title, sizeof(out->title), title, SIZE_MAX);
+    out->level = level;
+    return level;
+}
+
+mp_health_level_t mp_health_level(const mp_engine_t *e) {
+    return mp_evaluate_health(e, NULL);
+}
+
+void mp_compute_health(const mp_engine_t *e, mp_health_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    mp_evaluate_health(e, out);
 }
 
 /* ======================================================================== */
@@ -1062,7 +1050,7 @@ int mp_fmt_mem_total_short(uint64_t bytes, char *buf, size_t cap) {
 }
 
 int mp_fmt_speed(double bps, char *buf, size_t cap) {
-    if (!(bps >= 0.0)) bps = 0.0; /* negative or NaN */
+    if (!isfinite(bps) || bps <= 0.0) bps = 0.0;
     if (bps < 1024.0) return mp_snprintf(buf, cap, "%.0f B/s", bps);
     if (bps < 1024.0 * 1024.0) return mp_snprintf(buf, cap, "%.0f KB/s", bps / 1024.0);
     if (bps < 100.0 * 1024.0 * 1024.0) return mp_snprintf(buf, cap, "%.1f MB/s", bps / (1024.0 * 1024.0));

@@ -20,17 +20,7 @@ rm -rf "$BUILD_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 echo "==> Generating app icon..."
-ICON_PNG="$BUILD_DIR/icon_1024.png"
-ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
-swift "$ROOT_DIR/scripts/generate_icon.swift" "$ICON_PNG"
-mkdir -p "$ICONSET_DIR"
-
-for sz in 16 32 128 256 512; do
-    sips -z "$sz" "$sz" "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
-    sz2=$((sz * 2))
-    sips -z "$sz2" "$sz2" "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
-done
-iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
+bash "$ROOT_DIR/scripts/build_icon.sh" "$BUILD_DIR" "$RES_DIR/AppIcon.icns"
 
 echo "==> Compiling Swift sources (arm64 release)..."
 swiftc \

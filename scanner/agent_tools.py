@@ -16,6 +16,7 @@ macOS screencapture location, APFS local snapshots, and Chrome CoW clones.
 
 from __future__ import annotations
 
+from contextlib import closing
 import os
 import re
 import sqlite3
@@ -26,7 +27,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from apfs_ledger import fmt_bytes, get_mounted_external_volumes, list_local_snapshots
+from scan_tree import measure, PROBE_LIMIT
+from apfs_ledger import fmt_bytes, list_local_snapshots
 
 HOME = Path.home()
 HOME_STR = str(HOME)
@@ -44,107 +46,14 @@ def _expand_user_safe(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
 
 
-def _fast_dir_size(path: str, allowed_dev: int, deadline: float) -> tuple[int, int, float, list[tuple[int, str]]]:
-    """Fast single-subtree APFS size + file count + newest mtime + top 2 files."""
-    total = 0
-    files = 0
-    newest = 0.0
-    top2: list[tuple[int, str]] = []
-    try:
-        st0 = os.lstat(path)
-    except OSError:
-        return 0, 0, 0.0, []
-    if stat.S_ISLNK(st0.st_mode):
-        return st0.st_blocks * 512, 1, st0.st_mtime, []
-    if not stat.S_ISDIR(st0.st_mode):
-        b = st0.st_blocks * 512
-        return b, 1, st0.st_mtime, [(b, os.path.basename(path))]
-
-    stack = [path]
-    seen_hardlinks: set[tuple[int, int]] = set()
-    iters = 0
-    base_len = len(path.rstrip("/")) + 1
-    while stack:
-        if time.monotonic() > deadline:
-            break
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for e in it:
-                    iters += 1
-                    if (iters & 4095) == 0 and time.monotonic() > deadline:
-                        break
-                    try:
-                        st = e.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if allowed_dev and st.st_dev != allowed_dev:
-                        continue
-                    if stat.S_ISDIR(st.st_mode):
-                        if e.name.endswith(".code_sign_clone") or e.name.startswith("code_sign_clone."):
-                            continue
-                        stack.append(e.path)
-                    elif stat.S_ISREG(st.st_mode):
-                        files += 1
-                        if st.st_nlink > 1:
-                            key = (st.st_dev, st.st_ino)
-                            if key in seen_hardlinks:
-                                continue
-                            seen_hardlinks.add(key)
-                        b = st.st_blocks * 512
-                        total += b
-                        if st.st_mtime > newest:
-                            newest = st.st_mtime
-                        if b >= 5_000_000:
-                            rel = e.path[base_len:] if len(e.path) > base_len else e.name
-                            if len(top2) < 2:
-                                top2.append((b, rel))
-                                top2.sort(key=lambda x: x[0], reverse=True)
-                            elif b > top2[-1][0]:
-                                top2[-1] = (b, rel)
-                                top2.sort(key=lambda x: x[0], reverse=True)
-        except OSError:
-            continue
-    return total, files, newest or st0.st_mtime, top2
-
-
-# ---------------------------------------------------------------------------
-# Tool 1: inspect_subtree(path, top_k=8)
-# ---------------------------------------------------------------------------
-def tool_inspect_subtree(path: str, top_k: int = 8, min_mb: float = 20.0) -> dict[str, Any]:
-    target = _expand_user_safe(path)
-    if not os.path.isdir(target):
-        return {"ok": False, "path": tilde_path(target), "error": "not a directory"}
-    try:
-        allowed_dev = os.stat(target).st_dev
-    except OSError as e:
-        return {"ok": False, "path": tilde_path(target), "error": str(e)}
-
-    now = time.time()
-    deadline = time.monotonic() + 3.5
-    children: list[dict[str, Any]] = []
-    try:
-        entries = list(os.scandir(target))
-    except OSError as e:
-        return {"ok": False, "path": tilde_path(target), "error": str(e)}
-
-    per_item_budget = max(0.25, 3.0 / max(1, min(len(entries), 40)))
-    for e in entries:
-        if time.monotonic() > deadline:
-            break
-        if e.name in (".DS_Store", ".localized"):
-            continue
-        try:
-            if e.is_symlink():
-                continue
-        except OSError:
-            continue
-        sub_dl = min(deadline, time.monotonic() + per_item_budget)
-        b, fc, mt, top2 = _fast_dir_size(e.path, allowed_dev, sub_dl)
-        if b < int(min_mb * 1_000_000):
-            continue
+def subtree_result(snapshot: dict[str, Any], top_k: int) -> dict[str, Any]:
+    """Translate a scan-local rollup into the same format as a standalone probe."""
+    children = []
+    target = snapshot["path"]
+    partial = bool(snapshot.get("truncated") or snapshot.get("errors") or snapshot.get("skipped_mounts"))
+    for ch in snapshot["_children"][:top_k]:
         # Detect common Electron/Browser/App sub-cache patterns automatically
-        low_name = e.name.lower()
+        low_name = ch["name"].lower()
         sub_hint = "unknown"
         if low_name in ("cache", "caches", "cache.noindex", "code cache", "gpucache", "dawngraphitecache", "dawncache", "grshadercache", "shadercache", "crx_cache", "crashpad", "logs"):
             sub_hint = "app_sub_cache"
@@ -153,29 +62,22 @@ def tool_inspect_subtree(path: str, top_k: int = 8, min_mb: float = 20.0) -> dic
         elif any(k in low_name for k in ("session", "cookie", "local storage", "indexeddb", "keychain", "preferences", "default", "profile")):
             sub_hint = "user_state_or_profile"
 
-        children.append(
-            {
-                "name": e.name,
-                "path": e.path,
-                "display_path": tilde_path(e.path),
-                "is_dir": e.is_dir(follow_symlinks=False),
-                "physical_bytes": b,
-                "size_human": fmt_bytes(b),
-                "file_count": fc,
-                "newest_age_days": max(0, int((now - mt) / 86400)) if mt else 0,
-                "sub_hint": sub_hint,
-                "top_files": [f"{rel} ({fmt_bytes(sz)})" for sz, rel in top2],
-            }
-        )
+        children.append({**ch, "display_path": tilde_path(ch["path"]), "sub_hint": sub_hint,
+                         "partial": partial, "shared_links": snapshot.get("shared_links", 0)})
+    return {"ok": True, "path": target, "display_path": tilde_path(target),
+            "total_children_found": snapshot["_hits"], "children": children, "partial": partial}
 
-    children.sort(key=lambda x: x["physical_bytes"], reverse=True)
-    return {
-        "ok": True,
-        "path": target,
-        "display_path": tilde_path(target),
-        "total_children_found": len(children),
-        "children": children[:top_k],
-    }
+
+def tool_inspect_subtree(path: str, top_k: int = 8, min_mb: float = 20.0) -> dict[str, Any]:
+    target = _expand_user_safe(path)
+    try:
+        limit = min(PROBE_LIMIT, max(1, int(top_k)))
+        snapshot = measure(target, set(), time.monotonic() + 3.5, int(min_mb * 1_000_000), limit)
+        if not snapshot["is_dir"]:
+            return {"ok": False, "path": tilde_path(target), "error": "not a directory"}
+        return subtree_result(snapshot, limit)
+    except OSError as exc:
+        return {"ok": False, "path": tilde_path(target), "error": str(exc)}
 
 
 # ---------------------------------------------------------------------------
@@ -189,12 +91,11 @@ def tool_probe_artifact(path: str) -> dict[str, Any]:
     # SQLite freelist & WAL probe (strictly read-only)
     if os.path.isfile(target) and target.lower().endswith((".sqlite", ".sqlite3", ".db")):
         try:
-            con = sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=1.5)
-            pc = con.execute("PRAGMA page_count").fetchone()[0]
-            fc = con.execute("PRAGMA freelist_count").fetchone()[0]
-            ps = con.execute("PRAGMA page_size").fetchone()[0]
-            jm = con.execute("PRAGMA journal_mode").fetchone()[0]
-            con.close()
+            with closing(sqlite3.connect(Path(target).as_uri() + "?mode=ro", uri=True, timeout=1.5)) as con:
+                pc = con.execute("PRAGMA page_count").fetchone()[0]
+                fc = con.execute("PRAGMA freelist_count").fetchone()[0]
+                ps = con.execute("PRAGMA page_size").fetchone()[0]
+                jm = con.execute("PRAGMA journal_mode").fetchone()[0]
             total_b = pc * ps
             free_b = fc * ps
             wal_path = target + "-wal"
@@ -413,17 +314,19 @@ def run_root_cause_doctor(
     and produces concrete one-click or guided prescriptions (治本处方).
     """
     prescriptions: list[dict[str, Any]] = []
-    ext_vols = volume.get("other_volumes") or get_mounted_external_volumes("/")
+    if volume.get("path", "/") != "/":
+        return []
+    ext_vols = volume.get("other_volumes") or []
     best_ext = ext_vols[0] if ext_vols else None
     ae_cache_vol = next((v for v in ext_vols if "ae" in v["name"].lower() or "cache" in v["name"].lower()), best_ext)
 
     # 1. After Effects Disk Cache still writing to Macintosh HD while AE_Cache exists!
     ae_cache_item = next((it for it in items if it["path"].endswith("/Library/Caches/Adobe")), None)
-    ae_cfg = inspect_ae_disk_cache_config()
-    ae_on_sys = next((v for v in ae_cfg.get("versions", []) if v.get("on_system_drive")), None)
-    if ae_cache_item and ae_cache_item["physical_bytes"] >= 2_000_000_000 and ae_cache_vol:
-        cur_folder = ae_on_sys["disk_cache_folder"] if ae_on_sys else "~/Library/Caches/Adobe"
-        ver = ae_on_sys["version"] if ae_on_sys else "27.0"
+    ae_cfg = inspect_ae_disk_cache_config() if ae_cache_item and ae_cache_vol else {}
+    ae_on_sys = next((v for v in ae_cfg.get("versions", []) if v.get("on_system_drive") and v.get("enabled", True)), None)
+    if ae_cache_item and ae_cache_item["physical_bytes"] >= 2_000_000_000 and ae_cache_vol and ae_on_sys:
+        cur_folder = ae_on_sys["disk_cache_folder"]
+        ver = ae_on_sys["version"]
         prescriptions.append(
             {
                 "id": "fix_ae_disk_cache",
@@ -445,8 +348,8 @@ def run_root_cause_doctor(
         if it["path"].startswith(f"{HOME_STR}/Desktop/") and it["path"].lower().endswith((".mov", ".mp4"))
     ]
     desktop_vid_bytes = sum(it["physical_bytes"] for it in desktop_videos)
-    sc_cfg = inspect_screencapture_config()
-    if desktop_vid_bytes >= 3_000_000_000 and sc_cfg["is_desktop_default"] and best_ext:
+    sc_cfg = inspect_screencapture_config() if desktop_vid_bytes >= 3_000_000_000 and best_ext else {}
+    if desktop_vid_bytes >= 3_000_000_000 and best_ext and sc_cfg.get("is_desktop_default"):
         prescriptions.append(
             {
                 "id": "fix_screencapture_loc",
@@ -470,7 +373,7 @@ def run_root_cause_doctor(
                 "id": "fix_empty_trash",
                 "severity": "medium",
                 "title": f"注意：废纸篓中仍占着 {fmt_bytes(trash_b)} 物理空间未释放",
-                "detail": "移入废纸篓只是改名移动，不会增加可用空间。确认废纸篓内无需还原后，清空废纸篓即可立刻腾出真实空间。",
+                "detail": "移入废纸篓只是改名移动，不会增加可用空间。清空前请检查是否仍需还原。快照或共享块可能影响实际释放量。",
                 "action_type": "open_trash",
                 "fix_id": "open_trash",
                 "target_volume": "/",
@@ -505,8 +408,8 @@ def run_root_cause_doctor(
             {
                 "id": "info_chrome_clones",
                 "severity": "info",
-                "title": f"已自动去虚高：过滤 Chrome 的 {clones} 份 APFS 克隆体",
-                "detail": "Chrome 签名校验在 /private/var/folders 留了数百份 APFS CoW 克隆（传统工具会误报成 >1 TB），实际不占重复空间，重启电脑会自动清除。",
+                "title": f"检测到 Chrome 签名克隆目录下有 {clones} 项",
+                "detail": "扫描已跳过匹配的签名克隆目录。共享数据块的独占空间无法按文件大小直接推断。",
                 "action_type": "info",
                 "fix_id": "",
                 "target_volume": "/",

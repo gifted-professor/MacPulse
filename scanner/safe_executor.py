@@ -1,38 +1,31 @@
 #!/usr/bin/env python3
-"""
-MacPulse v3.0 — Transactional Safe Action Executor.
+"""Local MacPulse actions. Verify each regular file before trashing the source.
 
-Supports strictly gated, verifiable, reversible optimization actions:
-  1. offload:   Copy file/dir to external APFS volume via `ditto` (live progress),
-                verify byte count + file count + SHA-256 digest, record rollback
-                entry in `~/.cache/macpulse/offload_ledger.json`, then move
-                original to macOS Trash (default) OR release original if explicitly
-                requested after 100% hash match.
-  2. restore:   One-click rollback an offloaded item from external volume back to
-                its original location using `offload_ledger.json`.
-  3. run-cmd:   Execute ONLY strictly whitelisted, parameterized macOS cleanup CLIs
-                (zero shell eval, measures real free space before & after).
-  4. apply-fix: Execute audited root-cause fixes (screencapture default location,
-                AE Disk Cache folder redirection when AE is closed with `.bak` backup).
+The transfer ledger records a verified copy before requesting Finder Trash.
+A digest covers the entire manifest. Only three example hashes are retained.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
-import hashlib
+import fcntl
 import json
 import os
 import re
 import shutil
-import stat
+import tempfile
+import uuid
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-from apfs_ledger import fmt_bytes
+from apfs_ledger import fmt_bytes, get_mounted_external_volumes
+from scan_io import BEIJING, atomic_write, json_bytes
+from scan_tree import file_identity
+from offload_checks import manifest, verify
 from agent_tools import inspect_ae_disk_cache_config
 
 HOME = Path.home()
@@ -70,6 +63,7 @@ SAFE_COMMANDS: dict[str, dict[str, Any]] = {
 }
 
 FORBIDDEN_OFFLOAD_PREFIXES = (
+    "/Applications",
     "/System",
     "/usr",
     "/bin",
@@ -91,210 +85,149 @@ def emit(stream: bool, payload: dict[str, Any]) -> None:
         sys.stdout.flush()
 
 
-def _dir_logical_stats(path: str) -> tuple[int, int, list[str]]:
-    """Return (file_count, total_logical_bytes, top_files_for_hash)."""
-    if os.path.isfile(path):
-        st = os.lstat(path)
-        return 1, st.st_size, [path]
-    files = 0
-    total = 0
-    largest: list[tuple[int, str]] = []
-    for root_d, _dirs, fns in os.walk(path):
-        for fn in fns:
-            fp = os.path.join(root_d, fn)
-            try:
-                st = os.lstat(fp)
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                files += 1
-                total += st.st_size
-                if len(largest) < 5:
-                    largest.append((st.st_size, fp))
-                    largest.sort(key=lambda x: x[0], reverse=True)
-                elif st.st_size > largest[-1][0]:
-                    largest[-1] = (st.st_size, fp)
-                    largest.sort(key=lambda x: x[0], reverse=True)
-            except OSError:
-                continue
-    return files, total, [fp for _, fp in largest]
-
-
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            buf = f.read(4 * 1024 * 1024)
-            if not buf:
-                break
-            h.update(buf)
-    return h.hexdigest()
-
-
 def _move_to_macos_trash(path: str) -> tuple[bool, str]:
-    """Move path to macOS Trash using Finder/osascript (100% reversible)."""
-    esc = path.replace("\\", "\\\\").replace('"', '\\"')
-    script = f'tell application "Finder" to delete POSIX file "{esc}"'
-    p = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=30)
-    if p.returncode == 0 and not os.path.exists(path):
-        return True, "moved to macOS Trash"
-    # Fallback: atomic rename into ~/.Trash with unique suffix (same volume)
-    try:
-        trash_dir = HOME / ".Trash"
-        trash_dir.mkdir(parents=True, exist_ok=True)
-        base = os.path.basename(path.rstrip("/"))
-        dst = trash_dir / base
-        if dst.exists():
-            stamp = dt.datetime.now().strftime("%H%M%S")
-            dst = trash_dir / f"{base}_{stamp}"
-        os.rename(path, str(dst))
-        return True, f"moved to {dst}"
-    except OSError as e:
-        return False, str(e)
+    # Pass the path as data, and never retry an ambiguous Finder outcome by
+    # renaming into an existing Trash entry.
+    script = """on run argv
+    set targetFile to POSIX file (item 1 of argv)
+    tell application "Finder" to delete targetFile
+end run"""
+    p = subprocess.run(["/usr/bin/osascript", "-e", script, path], capture_output=True, text=True, timeout=30)
+    if p.returncode == 0 and not os.path.lexists(path):
+        return True, "已移入废纸篓"
+    return False, p.stderr.strip() or "无法确认废纸篓状态，请在访达检查"
 
 
 def _record_ledger(entry: dict[str, Any]) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    rows: list[dict[str, Any]] = []
-    if OFFLOAD_LEDGER.is_file():
-        try:
-            rows = json.loads(OFFLOAD_LEDGER.read_text(encoding="utf-8"))
-        except Exception:
-            rows = []
-    rows.append(entry)
-    OFFLOAD_LEDGER.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.chmod(OFFLOAD_LEDGER, 0o600)
+    # Lock a stable sibling: replacing the JSON must not release the lock.
+    with (CACHE_DIR / ".offload.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rows = json.loads(OFFLOAD_LEDGER.read_text(encoding="utf-8")) if OFFLOAD_LEDGER.exists() else []
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("搬移台账格式异常，已保留现有记录")
+        for i, row in enumerate(rows):
+            if row.get("id") == entry["id"]:
+                rows[i] = entry
+                break
+        else:
+            rows.append(entry)
+        atomic_write(OFFLOAD_LEDGER, json_bytes(rows), sync=True)
 
 
-# ---------------------------------------------------------------------------
-# 1. Atomic External Drive Offload
-# ---------------------------------------------------------------------------
-def cmd_offload(source: str, target_volume: str, post_action: str, stream: bool) -> dict[str, Any]:
-    src = os.path.abspath(os.path.expanduser(source))
-    tvol = os.path.abspath(target_volume)
+def _check_idle(src: Path) -> None:
+    args = ["+D", str(src)] if src.is_dir() else ["--", str(src)]
+    check = subprocess.run(["/usr/sbin/lsof", "-nP", "-F", "p", *args],
+                           capture_output=True, timeout=15)
+    if check.returncode == 0 or check.stdout:
+        raise ValueError("检测到正在使用的文件，请先关闭相关软件")
+    if check.returncode != 1 or check.stderr:
+        raise ValueError("无法确认文件占用状态，已停止搬移")
 
-    if not os.path.exists(src):
-        return {"ok": False, "error": f"源路径不存在：{src}"}
-    if any(src == p or src.startswith(p) for p in FORBIDDEN_OFFLOAD_PREFIXES):
-        return {"ok": False, "error": f"安全护栏拦截：禁止搬移核心路径 {src}"}
-    if not os.path.isdir(tvol) or not tvol.startswith("/Volumes/"):
-        return {"ok": False, "error": f"无效的目标外接盘：{tvol}"}
 
-    emit(stream, {"event": "progress", "percent": 5, "message": "正在核验源文件体积与目标外接盘余量…"})
-    src_files, src_bytes, src_top_files = _dir_logical_stats(src)
-    vst = os.statvfs(tvol)
-    vol_free = vst.f_frsize * vst.f_bavail
-    if vol_free < int(src_bytes * 1.10) + 500_000_000:
-        return {
-            "ok": False,
-            "error": f"目标外接盘空间不足：需要 {fmt_bytes(src_bytes)}，当前仅剩 {fmt_bytes(vol_free)}",
-        }
+def _destination(src: Path, target: Path, size: int) -> Path:
+    candidates = get_mounted_external_volumes()
+    volume = next((v for v in candidates if v["path"] == str(target)), None)
+    if not volume or target.stat().st_dev == src.stat().st_dev or src in target.parents:
+        raise ValueError("需要选择已挂载、可写且与源文件不同的本地卷")
+    if volume["avail_bytes"] < (size * 11 + 9) // 10 + 500_000_000:
+        raise ValueError(f"目标盘空间不足，当前仅剩 {volume['avail_human']}")
+    month = target / "MacPulse_Offload" / dt.datetime.now(BEIJING).strftime("%Y-%m")
+    month.mkdir(parents=True, exist_ok=True)
+    if month.resolve() != month or month.stat().st_dev != target.stat().st_dev:
+        raise ValueError("目标目录与挂载卷不匹配")
+    # A unique, atomically reserved directory prevents ditto from merging
+    # with an existing archive (including a partial copy from a prior run).
+    return Path(tempfile.mkdtemp(dir=month, prefix="transfer-")) / src.name
 
-    # Check if source is actively open for writing
+
+def _copy(src: Path, dst: Path, size: int, progress) -> None:
+    # Do not walk the destination repeatedly for progress. File size is O(1)
+    # for a single file. For directory transfers show elapsed time instead.
+    single_file = src.is_file()
+    start = time.monotonic()
+    with tempfile.TemporaryFile() as err:
+        with subprocess.Popen(["/usr/bin/ditto", str(src), str(dst)],
+                              stdout=subprocess.DEVNULL, stderr=err) as proc:
+            while True:
+                try:
+                    status = proc.wait(timeout=1.0)
+                    break
+                except subprocess.TimeoutExpired:
+                    elapsed = int(time.monotonic() - start)
+                    if single_file and dst.is_file():
+                        n = min(dst.stat().st_size, size)
+                        progress(12 + 65 * n // max(1, size), f"拷贝中 {fmt_bytes(n)} / {fmt_bytes(size)}")
+                    else:
+                        progress(12, f"正在拷贝目录，共 {fmt_bytes(size)}，已用 {elapsed} 秒")
+            if status:
+                err.seek(0)
+                raise ValueError("拷贝失败：" + err.read(800).decode("utf-8", "replace"))
+
+
+def cmd_offload(source: str, target_volume: str, post_action: str, stream: bool,
+                expected_identity=None) -> dict[str, Any]:
+    src = Path(os.path.abspath(os.path.expanduser(source)))
+    target = Path(os.path.abspath(target_volume))
+    dst = None
+    stage = "检查来源"
+    def progress(percent, message):
+        emit(stream, {"event": "progress", "percent": percent, "message": message})
+
     try:
-        lsof_cmd = ["/usr/sbin/lsof", "--", src] if os.path.isfile(src) else ["/usr/sbin/lsof", "+d", src]
-        lp = subprocess.run(lsof_cmd, capture_output=True, text=True, timeout=3)
-        if lp.returncode == 0 and len(lp.stdout.splitlines()) > 1:
-            return {"ok": False, "error": "检测到该文件/目录正被其他程序占用，请先关闭相关软件再搬移。"}
-    except Exception:
-        pass
-
-    month_dir = Path(tvol) / "MacPulse_Offload" / dt.datetime.now().strftime("%Y-%m")
-    month_dir.mkdir(parents=True, exist_ok=True)
-    base_name = os.path.basename(src.rstrip("/"))
-    dst = month_dir / base_name
-    if dst.exists():
-        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-        stem, suf = os.path.splitext(base_name)
-        dst = month_dir / (f"{stem}_{stamp}{suf}" if os.path.isfile(src) else f"{base_name}_{stamp}")
-    dst_str = str(dst)
-
-    emit(stream, {"event": "progress", "percent": 12, "message": f"正在使用 ditto 保留元数据拷贝至 {dst_str}…"})
-    t0 = time.monotonic()
-    proc = subprocess.Popen(["/usr/bin/ditto", src, dst_str], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    while proc.poll() is None:
-        time.sleep(0.35)
-        try:
-            if os.path.isfile(dst_str):
-                cur_b = os.path.getsize(dst_str)
-            elif os.path.isdir(dst_str):
-                _, cur_b, _ = _dir_logical_stats(dst_str)
-            else:
-                cur_b = 0
-            ratio = min(0.99, cur_b / max(1, src_bytes))
-            pct = 12 + int(ratio * 66)
-            dt_s = max(0.1, time.monotonic() - t0)
-            spd = cur_b / dt_s
-            emit(
-                stream,
-                {
-                    "event": "progress",
-                    "percent": pct,
-                    "message": f"拷贝中 {fmt_bytes(cur_b)} / {fmt_bytes(src_bytes)}（{fmt_bytes(spd)}/s）…",
-                },
-            )
-        except OSError:
-            pass
-
-    _, stderr_bytes = proc.communicate()
-    if proc.returncode != 0:
-        return {"ok": False, "error": f"拷贝失败：{stderr_bytes.decode('utf-8', errors='replace')[:240]}"}
-
-    # Step 3: Integrity verification (file count + exact logical bytes + SHA-256)
-    emit(stream, {"event": "progress", "percent": 82, "message": "拷贝完成，正在执行字节与 SHA-256 完整性校验…"})
-    dst_files, dst_bytes, _ = _dir_logical_stats(dst_str)
-    if dst_files != src_files or dst_bytes != src_bytes:
-        return {
-            "ok": False,
-            "error": f"完整性校验未通过（源 {src_files} 文件/{src_bytes}B vs 目标 {dst_files} 文件/{dst_bytes}B），原文件未动。",
+        roots = {Path("/"), HOME, HOME / "Library", HOME / "Desktop", HOME / "Downloads",
+                 HOME / "Documents", HOME / "Pictures", HOME / "Movies", HOME / ".slock/agents",
+                 HOME / ".codex", Path("/Users"), Path("/Volumes")}
+        if not source or post_action != "trash" or src in roots or src.is_symlink() or src.is_mount():
+            raise ValueError("该路径或操作不支持整项搬移")
+        if src.resolve(strict=True) != src or any(src == Path(p) or Path(p) in src.parents
+                                                   for p in FORBIDDEN_OFFLOAD_PREFIXES):
+            raise ValueError("不允许搬移核心目录或通过软链搬移")
+        if expected_identity is not None and file_identity(src.lstat()) != expected_identity:
+            raise ValueError("源文件自扫描后已变化，请重新扫描")
+        progress(5, "正在检查完整目录清单、文件占用和目标盘容量…")
+        _check_idle(src)
+        before = manifest(src)
+        total = sum(e.size for e in before.values())
+        dst = _destination(src, target, total)
+        stage = "拷贝"
+        progress(12, f"正在拷贝到 {dst}")
+        _copy(src, dst, total, progress)
+        stage = "校验"
+        progress(80, "正在核对完整目录清单和每个文件的 SHA-256…")
+        copied = manifest(dst)
+        verification = verify(src, dst, before, progress, copied=copied)
+        entry = {
+            "id": "offload_" + uuid.uuid4().hex,
+            "timestamp": dt.datetime.now(BEIJING).isoformat(timespec="seconds"),
+            "source": str(src), "destination": str(dst), "bytes": total,
+            "size_human": fmt_bytes(total), "file_count": verification["verified_sha256_count"],
+            **verification, "original_action": "pending_trash",
         }
-
-    hashes: list[dict[str, str]] = []
-    for sf in src_top_files[:3]:
-        rel = os.path.relpath(sf, src) if os.path.isdir(src) else ""
-        df = os.path.join(dst_str, rel) if rel else dst_str
-        s_hash = _sha256_file(sf)
-        d_hash = _sha256_file(df)
-        if s_hash != d_hash:
-            return {"ok": False, "error": f"SHA-256 校验不一致 ({os.path.basename(sf)})，原文件未动。"}
-        hashes.append({"file": rel or base_name, "sha256": s_hash})
-
-    # Step 4: Record ledger & handle original safely
-    emit(stream, {"event": "progress", "percent": 94, "message": "SHA-256 校验 100% 一致，正在登记回滚台账并处理原件…"})
-    free_before = os.statvfs("/").f_frsize * os.statvfs("/").f_bavail
-
-    # Always keep safety first: default moves original to macOS Trash (zero permanent deletion).
-    # Even if post_action == "trash", user knows copy is 100% verified on external drive and can empty Trash.
-    trash_ok, trash_note = _move_to_macos_trash(src)
-    if not trash_ok:
-        return {"ok": False, "error": f"副本已校验保存至 {dst_str}，但原件移入废纸篓失败：{trash_note}"}
-
-    entry = {
-        "id": f"offload_{int(time.time())}",
-        "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "source": src,
-        "destination": dst_str,
-        "bytes": src_bytes,
-        "size_human": fmt_bytes(src_bytes),
-        "file_count": src_files,
-        "verified_hashes": hashes,
-        "original_action": "trashed",
-    }
-    _record_ledger(entry)
-    free_after = os.statvfs("/").f_frsize * os.statvfs("/").f_bavail
-
-    emit(stream, {"event": "progress", "percent": 100, "message": "安全搬移完成！"})
-    return {
-        "ok": True,
-        "source": src,
-        "destination": dst_str,
-        "bytes": src_bytes,
-        "size_human": fmt_bytes(src_bytes),
-        "verified_sha256_count": len(hashes),
-        "original_note": "副本已通过 SHA-256 校验并落盘外接盘，原件已安全移入废纸篓（清空废纸篓即可立刻腾出主盘物理空间）。",
-        "ledger_path": str(OFFLOAD_LEDGER),
-        "root_free_before_human": fmt_bytes(free_before),
-        "root_free_after_human": fmt_bytes(free_after),
-    }
+        stage = "写入台账"
+        progress(94, "副本数据已校验，正在登记台账…")
+        _record_ledger(entry)
+        stage = "原件复核"
+        _check_idle(src)
+        if manifest(dst) != copied:
+            raise ValueError("副本已变化，保留原件")
+        if manifest(src) != before:
+            raise ValueError("源文件已变化，保留原件")
+        stage = "移入废纸篓"
+        ok, note = _move_to_macos_trash(str(src))
+        if not ok:
+            raise ValueError(note)
+        entry["original_action"] = "trashed"
+        result = {"ok": True, **entry, "original_note": note, "ledger_path": str(OFFLOAD_LEDGER)}
+        try:
+            _record_ledger(entry)
+        except (OSError, ValueError) as exc:
+            result["warning"] = f"原件已移入废纸篓，台账状态更新失败：{exc}"
+        progress(100, "搬移完成")
+        return result
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+        return {"ok": False, "error": f"{stage}失败，{exc}", "source": str(src),
+                "destination": str(dst) if dst else "", "source_exists": os.path.lexists(src)}
 
 
 # ---------------------------------------------------------------------------
@@ -310,14 +243,14 @@ def cmd_run_whitelisted(cmd_id: str) -> dict[str, Any]:
         return {"ok": False, "error": f"本机未找到可执行程序：{argv[0]}"}
     argv[0] = exe
 
-    free_before = os.statvfs("/").f_frsize * os.statvfs("/").f_bavail
+    free_before = shutil.disk_usage("/").free
     t0 = time.monotonic()
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=90)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "命令执行超时（90s）"}
 
-    free_after = os.statvfs("/").f_frsize * os.statvfs("/").f_bavail
+    free_after = shutil.disk_usage("/").free
     reclaimed = max(0, free_after - free_before)
     combined = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
     return {
@@ -336,11 +269,22 @@ def cmd_run_whitelisted(cmd_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 3. Root-Cause Prescriptions (治本修复)
 # ---------------------------------------------------------------------------
+def _patch_ae_folder(raw: bytes, current: str, target: str) -> bytes:
+    """Replace only the exact value. Preserve CR, mixed line endings and non-UTF8 bytes."""
+    if any(c in target for c in ('"', '\r', '\n')):
+        raise ValueError("AE 目录名中含不支持的字符")
+    match = re.search(rb'\["Disk Cache Controls"\][^\[]*?"Folder\s*\d*"\s*=\s*"([^"]+)"', raw)
+    if not match or match[1] != os.fsencode(current):
+        return raw
+    return raw[:match.start(1)] + os.fsencode(target) + raw[match.end(1):]
+
+
 def cmd_apply_fix(fix_id: str, target_volume: str) -> dict[str, Any]:
+    tvol = os.path.abspath(target_volume)
+    if fix_id in ("screencapture_location", "ae_disk_cache"):
+        if tvol not in {v["path"] for v in get_mounted_external_volumes()}:
+            return {"ok": False, "error": f"目标盘未挂载或不可写：{tvol}"}
     if fix_id == "screencapture_location":
-        tvol = os.path.abspath(target_volume)
-        if not os.path.isdir(tvol) or not tvol.startswith("/Volumes/"):
-            return {"ok": False, "error": f"无效外接盘：{tvol}"}
         dest_dir = os.path.join(tvol, "ScreenRecordings")
         os.makedirs(dest_dir, exist_ok=True)
         p = subprocess.run(
@@ -358,20 +302,19 @@ def cmd_apply_fix(fix_id: str, target_volume: str) -> dict[str, Any]:
             text=True,
             timeout=5,
         )
+        if chk.returncode or chk.stdout.strip() != dest_dir:
+            return {"ok": False, "error": "写入后未能确认录屏保存位置，请检查系统设置"}
         return {
             "ok": True,
             "fix_id": fix_id,
-            "message": f"✓ 已将 macOS 系统录屏/截屏默认保存路径改至 {chk.stdout.strip() or dest_dir}（即刻生效，不再挤占主盘桌面）。",
+            "message": f"已确认系统录屏和截屏默认保存路径为 {dest_dir}",
             "new_path": dest_dir,
         }
 
     if fix_id == "ae_disk_cache":
-        tvol = os.path.abspath(target_volume)
-        if not os.path.isdir(tvol) or not tvol.startswith("/Volumes/"):
-            return {"ok": False, "error": f"无效外接盘：{tvol}"}
         # Check if After Effects is currently running (modifying AE prefs while open gets overwritten on exit!)
         ps = subprocess.run(["/usr/bin/pgrep", "-if", "After Effects"], capture_output=True, text=True, timeout=3)
-        ae_running = ps.returncode == 0 and bool(ps.stdout.strip())
+        ae_running = ps.returncode != 1
         ae_cfg = inspect_ae_disk_cache_config()
         versions = ae_cfg.get("versions") or []
         if not versions:
@@ -380,7 +323,6 @@ def cmd_apply_fix(fix_id: str, target_volume: str) -> dict[str, Any]:
                 "error": "未找到 After Effects 偏好配置文件，请在 AE 菜单「设置 → 媒体和磁盘缓存」手动选择该外接盘。",
             }
         target_dir = os.path.join(tvol, "AE_Disk_Cache")
-        os.makedirs(target_dir, exist_ok=True)
         if ae_running:
             return {
                 "ok": False,
@@ -389,26 +331,25 @@ def cmd_apply_fix(fix_id: str, target_volume: str) -> dict[str, Any]:
             }
         updated = []
         for v in versions:
+            if not v.get("on_system_drive") or not v.get("enabled", True):
+                continue
             pf = Path(v["prefs_file"])
-            if not pf.is_file():
+            if not pf.is_file() or pf.is_symlink():
                 continue
             raw_bytes = pf.read_bytes()
-            # Preserve original backup before touching a single byte!
+            revised = _patch_ae_folder(raw_bytes, v["disk_cache_folder"], target_dir)
+            if revised == raw_bytes:
+                continue
+            os.makedirs(target_dir, exist_ok=True)
             bak = pf.with_suffix(pf.suffix + ".macpulse.bak")
+            if bak.exists() and bak.read_bytes() != raw_bytes:
+                bak = pf.with_suffix(pf.suffix + "." + uuid.uuid4().hex + ".macpulse.bak")
             if not bak.exists():
-                bak.write_bytes(raw_bytes)
-            eol = "\r\n" if b"\r\n" in raw_bytes else ("\r" if b"\r" in raw_bytes else "\n")
-            text = raw_bytes.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
-            new_text, count = re.subn(
-                r'(\["Disk Cache Controls"\][^\[]*?"Folder\s*\d*"\s*=\s*")([^"]+)(")',
-                lambda m: m.group(1) + target_dir + m.group(3),
-                text,
-                count=1,
-                flags=re.S,
-            )
-            if count > 0:
-                pf.write_bytes(new_text.replace("\n", eol).encode("utf-8"))
-                updated.append(f"AE {v['version']} -> {target_dir}")
+                atomic_write(bak, raw_bytes, sync=True)
+            if pf.read_bytes() != raw_bytes:
+                return {"ok": False, "error": f"偏好文件已变化，已停止写入 {pf.name}"}
+            atomic_write(pf, revised, sync=True)
+            updated.append(f"AE {v['version']} -> {target_dir}")
         if not updated:
             return {"ok": False, "error": "未匹配到 Disk Cache Folder 键，请在 AE 设置中手动指定。"}
         return {
@@ -428,6 +369,7 @@ def main() -> int:
     p_off = sub.add_parser("offload")
     p_off.add_argument("--source", required=True)
     p_off.add_argument("--target-volume", required=True)
+    p_off.add_argument("--identity", type=json.loads)
     p_off.add_argument("--post-action", default="trash", choices=["trash"])
     p_off.add_argument("--stream-progress", action="store_true")
 
@@ -440,7 +382,7 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "offload":
-        res = cmd_offload(args.source, args.target_volume, args.post_action, args.stream_progress)
+        res = cmd_offload(args.source, args.target_volume, args.post_action, args.stream_progress, args.identity)
         if args.stream_progress:
             emit(True, {"event": "result", "data": res})
         else:
@@ -453,7 +395,10 @@ def main() -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "apply-fix":
-        res = cmd_apply_fix(args.fix_id, args.target_volume)
+        try:
+            res = cmd_apply_fix(args.fix_id, args.target_volume)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            res = {"ok": False, "error": str(exc)}
         sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
         return 0 if res.get("ok") else 1
 

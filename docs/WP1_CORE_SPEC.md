@@ -51,7 +51,6 @@
   - Cache `total_ram_bytes` via `CTL_HW / HW_MEMSIZE`
   - Cache `core_count` via `CTL_HW / HW_NCPU`
   - Cache `chip_name` via `machdep.cpu.brand_string`
-  - Cache `boot_time_sec` via `CTL_KERN / KERN_BOOTTIME`
   - Pre-resolve numeric MIBs via `sysctlnametomib`:
     - `vm.swapusage`
     - `kern.memorystatus_vm_pressure_level`
@@ -62,14 +61,14 @@
   - Compute delta `user`, `system`, `idle`, `nice` using unsigned wrapping subtraction (`uint32_t`).
   - Push `total_pct` into circular ring buffer `history[hist_head]` (0 `memmove`!).
   - Load average via `sysctl({CTL_VM, VM_LOADAVG}, 2, &la, ...)` -> `fscale`.
-  - Uptime = `time(NULL) - e->boot_time_sec` (clamped >= 0).
+  - Uptime uses `CLOCK_MONOTONIC` in v3.1. CPU and network deltas are coalesced for 200 ms.
 - **Memory (`MP_SAMPLE_CPU_MEM`)**:
   - `host_statistics64(e->host_port, HOST_VM_INFO64, ...)` matching Activity Monitor exact formula:
     - `app_bytes = (internal > purgeable ? internal - purgeable : 0) * page_size`
     - `wired_bytes = wire_count * page_size`
     - `compressed_bytes = compressor_page_count * page_size`
     - `cached_bytes = (external_page_count + purgeable_count) * page_size`
-    - `free_bytes = (free_count + speculative_count) * page_size`
+    - `free_bytes = free_count * page_size` in v3.1. The kernel includes speculative pages in this count.
     - `used_bytes = min(total_ram, app + wired + compressed)`
   - Swap, pressure, headroom via pre-resolved numeric MIB `sysctl()`.
 - **Network (`MP_SAMPLE_NICLIST` & `MP_SAMPLE_NETWORK`)**:

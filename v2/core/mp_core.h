@@ -3,7 +3,7 @@
  *
  * Design contract:
  *   - mp_engine_init() performs every one-time lookup (host port, timebase,
- *     page size, RAM size, chip name, boot time, numeric sysctl MIBs) and
+ *     page size, RAM size, chip name, numeric sysctl MIBs) and
  *     primes CPU / NIC / mount baselines.
  *   - mp_tick() never calls malloc/free. All state lives inside the fixed-size
  *     mp_engine_t (allocate it once: static storage or a single calloc).
@@ -38,8 +38,7 @@ extern "C" {
 #define MP_MIB_MAX         12   /* == CTL_MAXNAME */
 
 /* Minimum interval before a CPU / network delta is committed. Calls made
- * sooner still read the kernel counters but keep the previous baseline, so
- * rates never come from sub-scheduler-tick noise (mirrors v1's 0.2 s rule). */
+ * sooner reuse the committed rates. Explicit NIC discovery still runs. */
 #define MP_MIN_RATE_INTERVAL_NS 200000000ull
 
 /* ------------------------------------------------------------------------ */
@@ -94,6 +93,7 @@ typedef struct {
     float    history[MP_CPU_HIST_LEN]; /* ring buffer of total_pct */
     uint8_t  hist_head;                /* next write slot          */
     uint8_t  hist_count;
+    uint64_t history_version;
 } mp_cpu_t;
 
 typedef struct {
@@ -131,6 +131,7 @@ typedef struct {
     float   tx_history[MP_NET_HIST_LEN];
     uint8_t hist_head;
     uint8_t hist_count;
+    uint64_t history_version;
 } mp_network_t;
 
 typedef struct {
@@ -195,7 +196,6 @@ typedef struct mp_engine {
     mach_timebase_info_data_t timebase;
     uint64_t                  page_size;
     uint64_t                  total_ram_bytes;
-    int64_t                   boot_time_sec;
 
     int    mib_swap[MP_MIB_MAX];
     size_t mib_swap_len;
@@ -228,12 +228,19 @@ typedef struct mp_engine {
  * still usable; affected metrics stay zero). */
 int  mp_engine_init(mp_engine_t *e);
 
+/* A zero-initialised engine may also be used with MP_SAMPLE_PROCS alone.
+ * It obtains the clock conversion lazily, without acquiring a host port or
+ * probing disks, network interfaces, CPU and memory. */
+
 /* Releases the cached host port send right. */
 void mp_engine_destroy(mp_engine_t *e);
 
 /* Samples the requested subsystems. Returns the subset of flags that
  * completed successfully. Zero heap allocations. */
 uint32_t mp_tick(mp_engine_t *e, uint32_t flags);
+
+/* Drop baselines on wake or after a visibility gap. */
+void mp_reset_rates(mp_engine_t *e, uint32_t flags);
 
 /* Event-driven inputs (thermal notification, IOKit power source callback,
  * cold async APFS purgeable query). */
@@ -245,6 +252,7 @@ bool mp_set_volume_purgeable(mp_engine_t *e, const char *path, int64_t bytes);
 const mp_volume_t *mp_system_volume(const mp_engine_t *e);
 
 /* Same priority order and Chinese copy as v1 SystemSnapshot.healthSummary. */
+mp_health_level_t mp_health_level(const mp_engine_t *e); /* no formatting */
 void mp_compute_health(const mp_engine_t *e, mp_health_t *out);
 
 /* ------------------------------------------------------------------------ */

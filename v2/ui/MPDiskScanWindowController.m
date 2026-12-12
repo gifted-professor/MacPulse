@@ -1,9 +1,9 @@
 /*
- * MacPulse v3.0 — Native AppKit Agentic Disk Optimizer Cockpit.
+ * MacPulse v3.1 — Native AppKit Agentic Disk Optimizer Cockpit.
  *
  * Upgraded per Gemini 4 Carbon's architectural review:
- *   - 100% Zero-Gap APFS Holographic Ledger Bar (System/VM, Safe, Review,
- *     Protected, Long-Tail, Snapshots/TCC, Free — 0 B closure error)
+ *   - Disk capacity and file block estimates (System/VM, Safe, Review,
+ *     Protected, Long-Tail, Snapshots/TCC, Free)
  *   - Live streaming Multi-Turn Agent Investigation Trace ("Agent 侦察现场")
  *   - Preliminary instant-render frame before Turn 2 LLM finishes
  *   - Root-Cause Prescription Strip (one-click AE Disk Cache & screencapture fixes)
@@ -15,6 +15,8 @@
  * Pure AppKit + QuartzCore (zero SwiftUI/Combine/Metal, zero idle footprint when closed).
  */
 #import "MPDiskScanWindowController.h"
+#import "MPJSONTask.h"
+#import "MPScanSnapshot.h"
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 
@@ -57,7 +59,7 @@ static NSColor *SCTierColor(NSString *tier) {
 }
 
 static NSString *SCTierLabel(NSString *tier) {
-    if ([tier isEqualToString:@"safe"])      return @"可放心清";
+    if ([tier isEqualToString:@"safe"])      return @"缓存候选";
     if ([tier isEqualToString:@"review"])    return @"建议确认";
     return @"保护禁删";
 }
@@ -197,7 +199,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 @end
 
 /* ========================================================================== */
-/* 100% Zero-Gap APFS Holographic Ledger Bar                                   */
+/* Disk capacity and file block estimates                                   */
 /* ========================================================================== */
 
 @interface MPLedgerBarView : NSView
@@ -224,7 +226,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 
         _segLayers = [NSMutableArray array];
         _headerLeft = SCMakeLabel(SC_Font(11.0, NSFontWeightSemibold), SC_W(0.90), NSTextAlignmentLeft, NO);
-        _headerLeft.stringValue = @"100% APFS 容器全息对账";
+        _headerLeft.stringValue = @"磁盘占用估算";
         [self addSubview:_headerLeft];
 
         _headerRight = SCMakeLabel(SC_Mono(10.0, NSFontWeightMedium), SC_RGB(0.42, 0.90, 0.72, 0.92), NSTextAlignmentRight, NO);
@@ -239,7 +241,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         [self addSubview:_barTrack];
 
         _legendLbl = SCMakeLabel(SC_Font(10.0, NSFontWeightRegular), SC_W(0.68), NSTextAlignmentLeft, NO);
-        _legendLbl.stringValue = @"启动扫描后按 系统/VM · 可清缓存 · 可外移 · 保护核心 · 长尾 · 快照/盲区 · 可用 100% 闭合对账";
+        _legendLbl.stringValue = @"扫描后显示系统、缓存、个人资料、未归因空间和可用容量";
         [self addSubview:_legendLbl];
     }
     return self;
@@ -249,14 +251,23 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 
 - (void)updateWithLedger:(nullable NSDictionary *)ledger {
     _ledger = ledger;
-    if (!ledger) return;
+    if (!ledger) {
+        _headerLeft.stringValue = @"磁盘占用估算";
+        _headerRight.stringValue = @"等待扫描…";
+        _legendLbl.stringValue = @"";
+        self.toolTip = nil;
+        [self relayoutSegments];
+        return;
+    }
 
     NSString *totalH = ledger[@"total_human"] ?: @"";
     NSString *usedH = ledger[@"used_human"] ?: @"";
     NSString *freeH = ledger[@"free_human"] ?: @"";
-    NSString *errH = ledger[@"closure_error_human"] ?: @"0 B";
-    _headerLeft.stringValue = [NSString stringWithFormat:@"100%% APFS 容器空间对账（已用 %@ / %@ · 可用 %@）", usedH, totalH, freeH];
-    _headerRight.stringValue = [NSString stringWithFormat:@"闭环误差 %@", errH];
+    BOOL overlap = [ledger[@"overlap_bytes"] longLongValue] > 0;
+    NSString *errH = overlap ? ledger[@"overlap_human"] : (ledger[@"unattributed_human"] ?: @"未知");
+    _headerRight.textColor = overlap ? NSColor.systemOrangeColor : SC_W(0.75);
+    _headerLeft.stringValue = [NSString stringWithFormat:@"磁盘容量（已用 %@ / %@ · 可用 %@）", usedH, totalH, freeH];
+    _headerRight.stringValue = [NSString stringWithFormat:@"%@ %@", overlap ? @"超额估算" : @"未归因", errH];
 
     NSArray *segs = [ledger[@"segments"] isKindOfClass:[NSArray class]] ? ledger[@"segments"] : @[];
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
@@ -291,8 +302,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 }
 
 - (void)relayoutSegments {
-    for (CALayer *l in _segLayers) [l removeFromSuperlayer];
-    [_segLayers removeAllObjects];
+    for (CALayer *l in _segLayers) l.hidden = YES;
     if (!_ledger) return;
 
     NSArray *segs = [_ledger[@"segments"] isKindOfClass:[NSArray class]] ? _ledger[@"segments"] : @[];
@@ -306,17 +316,23 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     CGFloat x = 0.0;
+    double estimate = 0;
+    for (NSDictionary *seg in segs) if (![seg[@"key"] isEqual:@"free"]) estimate += [seg[@"bytes"] doubleValue];
+    double scale = estimate > 0 ? [_ledger[@"used_bytes"] doubleValue] / estimate : 0;
     for (NSUInteger i = 0; i < segs.count; i++) {
         NSDictionary *s = segs[i];
         double b = [s[@"bytes"] doubleValue];
         if (b <= 0) continue;
-        CGFloat segW = (i == segs.count - 1) ? MAX(0, barW - x) : MAX(2.0, (CGFloat)(b / total) * barW);
-        if (x + segW > barW) segW = MAX(0, barW - x);
-        CALayer *l = [CALayer layer];
+        CGFloat segW = [s[@"key"] isEqual:@"free"] ? MAX(0, barW - x) : (CGFloat)(b * scale / total) * barW;
+        while (_segLayers.count <= i) {
+            CALayer *layer = [CALayer layer];
+            [_barTrack.layer addSublayer:layer];
+            [_segLayers addObject:layer];
+        }
+        CALayer *l = _segLayers[i];
+        l.hidden = NO;
         l.backgroundColor = SCLedgerColor(s[@"key"] ?: @"").CGColor;
-        l.frame = CGRectMake(x, 0, MAX(0, segW - 1.0), barH);
-        [_barTrack.layer addSublayer:l];
-        [_segLayers addObject:l];
+        l.frame = CGRectMake(x, 0, segW, barH);
         x += segW;
     }
     [CATransaction commit];
@@ -421,6 +437,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 @property (nonatomic, strong) NSMutableArray<MPCheckToggleTarget *> *toggleTargets;
 - (instancetype)initWithItem:(NSDictionary *)item
                        width:(CGFloat)width
+                allowActions:(BOOL)allowActions
                 doneStatuses:(NSDictionary<NSString *, NSString *> *)doneStatuses
                selectedPaths:(NSSet<NSString *> *)selectedPaths
               onToggleSelect:(void (^)(NSString *path, BOOL selected))onToggleSelect
@@ -437,6 +454,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 
 - (instancetype)initWithItem:(NSDictionary *)item
                        width:(CGFloat)width
+                allowActions:(BOOL)allowActions
                 doneStatuses:(NSDictionary<NSString *, NSString *> *)doneStatuses
                selectedPaths:(NSSet<NSString *> *)selectedPaths
               onToggleSelect:(void (^)(NSString *path, BOOL selected))onToggleSelect
@@ -470,8 +488,8 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         NSString *safeCmdId = [item[@"safe_cmd_id"] isKindOfClass:[NSString class]] ? item[@"safe_cmd_id"] : @"";
         NSString *cmdDisp = [item[@"action_command"] isKindOfClass:[NSString class]] ? item[@"action_command"] : @"";
         BOOL isDir = [item[@"is_dir"] boolValue];
-        BOOL canTrash = [item[@"can_trash"] boolValue] && !isDone;
-        BOOL canOffload = [item[@"can_offload"] boolValue] && !isDone;
+        BOOL canTrash = allowActions && [item[@"can_trash"] boolValue] && !isDone;
+        BOOL canOffload = allowActions && [item[@"can_offload"] boolValue] && !isDone;
         NSInteger fileCount = [item[@"file_count"] integerValue];
         NSInteger ageDays = [item[@"newest_age_days"] integerValue];
 
@@ -533,6 +551,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         NSMutableString *meta = [NSMutableString stringWithFormat:@"%@  ·  %ld 个文件  ·  %@",
                                  dispPath, (long)fileCount,
                                  ageDays == 0 ? @"今天更新" : [NSString stringWithFormat:@"%ld 天前更新", (long)ageDays]];
+        if ([item[@"partial"] boolValue]) [meta appendString:@"  ·  统计未完成"];
         if (launchdRefs.count > 0) [meta appendString:@"  ·  🔒 LaunchAgent护栏"];
         else if (symlinkRefs.count > 0) [meta appendString:@"  ·  🔗 软链保护"];
         else if (hardProtected) [meta appendString:@"  ·  🔒 核心保护"];
@@ -591,8 +610,8 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
                 BOOL sDone = (sDoneTag.length > 0);
                 NSString *sTier = [sub[@"tier"] isKindOfClass:[NSString class]] ? sub[@"tier"] : @"review";
                 NSColor *sCol = sDone ? SC_W(0.38) : SCTierColor(sTier);
-                BOOL sCanTrash = [sub[@"can_trash"] boolValue] && !sDone;
-                BOOL sCanOffload = [sub[@"can_offload"] boolValue] && !sDone;
+                BOOL sCanTrash = allowActions && [sub[@"can_trash"] boolValue] && !sDone;
+                BOOL sCanOffload = allowActions && [sub[@"can_offload"] boolValue] && !sDone;
 
                 CGFloat sx = 10.0;
                 if (sCanTrash) {
@@ -695,7 +714,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
             btnX -= 6.0;
         }
 
-        if (safeCmdId.length > 0 && !isDone) {
+        if (allowActions && safeCmdId.length > 0 && !isDone) {
             CGFloat bw = 78.0;
             btnX -= bw;
             MPScanPillButton *bExec = [[MPScanPillButton alloc] initWithTitle:@"执行官方清理"
@@ -729,7 +748,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
             [self addSubview:bRev];
         }
 
-        if (cmdDisp.length > 0 && !isDone) {
+        if (allowActions && cmdDisp.length > 0 && !isDone) {
             CGFloat cmdW = MAX(0, btnX - padL - 10);
             if (cmdW > 90) {
                 NSTextField *cmdLbl = SCMakeLabel(SC_Mono(10.0, NSFontWeightRegular), SC_RGB(0.50, 0.84, 1.0, 0.85), NSTextAlignmentLeft, NO);
@@ -753,7 +772,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 @end
 
 /* ========================================================================== */
-/* MPDiskScanWindowController (v3.0 Cockpit)                                   */
+/* MPDiskScanWindowController (v3.1 Cockpit)                                   */
 /* ========================================================================== */
 
 @implementation MPDiskScanWindowController {
@@ -778,7 +797,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     NSTextField *_statusLbl;
     MPScanPillButton *_backToRootBtn;
 
-    /* 100% APFS Ledger Bar */
+    /* Disk capacity */
     MPLedgerBarView *_ledgerBar;
 
     /* Agent Live Investigation Trace Strip */
@@ -838,14 +857,12 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     NSTask *_scanTask;
     NSTask *_execTask;
     NSTask *_askTask;
-    dispatch_queue_t _ioQueue;
-    NSMutableData *_stdoutBuffer;
-    NSMutableData *_execStdoutBuffer;
+    BOOL _resultIsLive;
+    NSUInteger _viewGeneration;
 }
 
 - (instancetype)initWithInitialVolume:(nullable NSString *)volumePath {
     if ((self = [super init])) {
-        _ioQueue = dispatch_queue_create("com.giftedprofessor.macpulse.diskscan.io", DISPATCH_QUEUE_SERIAL);
         _doneStatuses = [NSMutableDictionary dictionary];
         _selectedPaths = [NSMutableSet set];
         _selectableByPath = [NSMutableDictionary dictionary];
@@ -859,7 +876,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         ];
         [self buildWindow];
         [self populateVolumesSelecting:volumePath];
-        [self loadCachedScanIfAvailable];
+        [self volumeChanged:nil];
     }
     return self;
 }
@@ -881,7 +898,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
                                                     NSWindowStyleMaskFullSizeContentView
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
-    _window.title = @"MacPulse AI 智能扫盘 v3.0";
+    _window.title = @"MacPulse AI 智能扫盘 v3.1";
     _window.titleVisibility = NSWindowTitleHidden;
     _window.titlebarAppearsTransparent = YES;
     _window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -928,15 +945,17 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 
     /* ---- Header ---- */
     _titleLbl = SCMakeLabel(SC_Font(15.5, NSFontWeightBold), [NSColor whiteColor], NSTextAlignmentLeft, NO);
-    _titleLbl.stringValue = @"✦ AI 智能扫盘 v3.0";
+    _titleLbl.stringValue = @"✦ AI 智能扫盘 v3.1";
     [_root addSubview:_titleLbl];
 
     _subLbl = SCMakeLabel(SC_Font(10.5, NSFontWeightRegular), SC_W(0.58), NSTextAlignmentLeft, NO);
-    _subLbl.stringValue = @"多轮只读侦察 Agent · 100% APFS 闭环账本 · 治本处方与安全外移";
+    _subLbl.stringValue = @"磁盘占用分析 · 本地规则或 Gemini · 逐文件校验搬移";
     [_root addSubview:_subLbl];
 
     _volumePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     _volumePopup.controlSize = NSControlSizeSmall;
+    _volumePopup.target = self;
+    _volumePopup.action = @selector(volumeChanged:);
     _volumePopup.font = SC_Font(11.0, NSFontWeightMedium);
     [_root addSubview:_volumePopup];
 
@@ -947,7 +966,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         @"Gemini 4 Hydrogen (推荐)",
         @"Gemini 4 Neon (深度)",
         @"Gemini 3.5 Flash-Lite (极速)",
-        @"离线规则模式 (秒级)",
+        @"离线规则模式",
     ]];
     [_modelPopup selectItemAtIndex:0];
     [_root addSubview:_modelPopup];
@@ -973,7 +992,6 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     _backToRootBtn.hidden = YES;
     _backToRootBtn.onClick = ^{
         MPDiskScanWindowController *s = weakSelf; if (!s) return;
-        s->_currentDrillPath = nil;
         [s startScanWithDrillPath:nil];
     };
     [_statusBar addSubview:_backToRootBtn];
@@ -989,7 +1007,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     _statusLbl = SCMakeLabel(SC_Font(11.0, NSFontWeightRegular), SC_W(0.84), NSTextAlignmentLeft, NO);
     [_statusBar addSubview:_statusLbl];
 
-    /* ---- 100% APFS Ledger Bar ---- */
+    /* ---- Disk capacity ---- */
     _ledgerBar = [[MPLedgerBarView alloc] initWithFrame:NSZeroRect];
     [_root addSubview:_ledgerBar];
 
@@ -1036,7 +1054,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         [s rebuildItemList];
     };
     _cardAll = [[MPScanFilterCard alloc] initWithKey:@"all" title:@"核心高占用项" accent:SC_RGB(0.36, 0.78, 1.0, 1)];
-    _cardSafe = [[MPScanFilterCard alloc] initWithKey:@"safe" title:@"可放心清理" accent:SCTierColor(@"safe")];
+    _cardSafe = [[MPScanFilterCard alloc] initWithKey:@"safe" title:@"缓存候选" accent:SCTierColor(@"safe")];
     _cardReview = [[MPScanFilterCard alloc] initWithKey:@"review" title:@"建议确认 / 外移" accent:SCTierColor(@"review")];
     _cardProtected = [[MPScanFilterCard alloc] initWithKey:@"protected" title:@"保护禁删 (含拆解)" accent:SCTierColor(@"protected")];
     for (MPScanFilterCard *c in @[ _cardAll, _cardSafe, _cardReview, _cardProtected ]) {
@@ -1058,13 +1076,13 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     _headlineLbl.stringValue = @"点击右上角「开始扫盘」，由 Gemini Agent 自主解剖磁盘黑盒";
     [_summaryBox addSubview:_headlineLbl];
 
-    _selectAllSafeBtn = [[MPScanPillButton alloc] initWithTitle:@"全选绿灯缓存" tint:SCTierColor(@"safe") filled:NO];
+    _selectAllSafeBtn = [[MPScanPillButton alloc] initWithTitle:@"全选可处理缓存" tint:SCTierColor(@"safe") filled:NO];
     _selectAllSafeBtn.hidden = YES;
     _selectAllSafeBtn.onClick = ^{ [weakSelf selectAllSafeItems]; };
     [_summaryBox addSubview:_selectAllSafeBtn];
 
     _summaryLbl = SCMakeLabel(SC_Font(11.0, NSFontWeightRegular), SC_W(0.84), NSTextAlignmentLeft, YES);
-    _summaryLbl.stringValue = @"先在 12 秒内建立 100% APFS 闭合账本，再由 Gemini 多轮自主调用只读探针拆解大型黑盒目录并输出治本方案。";
+    _summaryLbl.stringValue = @"先按本机文件统计占用。选择离线规则模式时，不会调用 Gemini。";
     [_summaryBox addSubview:_summaryLbl];
 
     /* ---- Scrollable Item List ---- */
@@ -1205,7 +1223,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         y += 32.0;
     }
 
-    /* 100% APFS Ledger Bar */
+    /* Disk capacity */
     _ledgerBar.frame = NSMakeRect(pad, y, innerW, 63.0);
     y += 70.0;
 
@@ -1318,6 +1336,8 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         NSString *name = nil;
         [u getResourceValue:&name forKey:NSURLVolumeNameKey error:NULL];
         if (!name.length) name = p.lastPathComponent;
+        if ([_volumePaths containsObject:p]) continue;
+        if ([_volumePopup itemWithTitle:name]) name = [NSString stringWithFormat:@"%@ (%@)", name, p];
         [_volumePopup addItemWithTitle:name];
         [_volumePaths addObject:p];
     }
@@ -1367,31 +1387,43 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 #pragma mark - Public API
 
 - (void)showAndFocusWithVolume:(nullable NSString *)volumePath {
-    [self populateVolumesSelecting:volumePath];
+    if (!_isScanning && !_isExecuting && ![[self selectedVolumePath] isEqual:volumePath]) {
+        [self populateVolumesSelecting:volumePath];
+        [self volumeChanged:nil];
+    }
     [NSApp activateIgnoringOtherApps:YES];
     [_window makeKeyAndOrderFront:nil];
 }
 
 - (void)cancelActiveTasks {
-    if (_scanTask) {
-        NSPipe *p = [_scanTask.standardOutput isKindOfClass:[NSPipe class]] ? _scanTask.standardOutput : nil;
-        p.fileHandleForReading.readabilityHandler = nil;
-        if (_scanTask.isRunning) [_scanTask terminate];
-        _scanTask = nil;
-    }
-    if (_execTask) {
-        NSPipe *p = [_execTask.standardOutput isKindOfClass:[NSPipe class]] ? _execTask.standardOutput : nil;
-        p.fileHandleForReading.readabilityHandler = nil;
-        if (_execTask.isRunning) [_execTask terminate];
-        _execTask = nil;
-    }
-    if (_askTask) {
-        if (_askTask.isRunning) [_askTask terminate];
-        _askTask = nil;
-    }
-    _isScanning = NO;
-    _isExecuting = NO;
-    _isAsking = NO;
+    ++_viewGeneration;
+    if (_scanTask.isRunning) [_scanTask terminate];
+    if (_askTask.isRunning) [_askTask terminate];
+    _scanTask = _askTask = nil;
+    _isScanning = _isAsking = NO;
+    _qaSendBtn.title = @"问 Gemini";
+    _qaSendBtn.enabled = YES;
+    _volumePopup.enabled = !_isExecuting;
+    _modelPopup.enabled = YES;
+    /* A live transfer continues through verification. A scan or window
+     * teardown must never terminate a previously confirmed file operation. */
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (!_isExecuting) return YES;
+    NSBeep();
+    _statusLbl.stringValue = @"文件操作进行中，请等待操作结束后再关闭窗口";
+    return NO;
+}
+
+- (void)setExecuting:(BOOL)busy {
+    _isExecuting = busy;
+    _scanBtn.enabled = !busy;
+    _volumePopup.enabled = !busy && !_isScanning;
+    _backToRootBtn.enabled = !busy;
+    _batchTrashBtn.enabled = !busy;
+    _selectAllSafeBtn.enabled = !busy;
+    if (!busy) _backToRootBtn.hidden = !_currentDrillPath.length;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -1405,23 +1437,69 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 
 #pragma mark - Cached Load
 
-- (void)loadCachedScanIfAvailable {
-    NSString *cachePath = [NSHomeDirectory() stringByAppendingPathComponent:@".cache/macpulse/last_scan_latest.json"];
-    NSData *data = [NSData dataWithContentsOfFile:cachePath];
-    if (!data.length) return;
-    NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    if (![obj isKindOfClass:[NSDictionary class]] || ![obj[@"items"] isKindOfClass:[NSArray class]]) return;
-    [self applyScanResult:obj preliminary:NO];
+- (void)clearResult {
+    _resultIsLive = NO;
+    _currentResult = nil;
+    _exportBtn.enabled = NO;
+    [_selectedPaths removeAllObjects];
+    [_doneStatuses removeAllObjects];
+    [_selectableByPath removeAllObjects];
+    [_traceLines removeAllObjects];
+    _qaAnswerVisible = NO;
+    _qaAnswerText.string = @"";
+    _batchBar.hidden = _traceBox.hidden = _rxBox.hidden = _selectAllSafeBtn.hidden = YES;
+    _activeFilter = @"all";
+    [self updateFilterSelection];
+    for (MPScanFilterCard *card in @[_cardAll, _cardSafe, _cardReview, _cardProtected]) {
+        card.valueLabel.stringValue = @"—";
+        card.subLabel.stringValue = @"";
+    }
+    _headlineLbl.stringValue = @"选择扫描模式后点击「开始扫盘」";
+    _summaryLbl.stringValue = @"文件占用按已分配磁盘块估算。离线模式不会调用 Gemini。";
+    _subLbl.stringValue = [self selectedVolumePath];
+    [_ledgerBar updateWithLedger:nil];
+    [self rebuildItemList];
+}
+
+- (NSString *)cachedScanPath {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@".cache/macpulse/last_scan_latest.json"];
+}
+
+- (void)volumeChanged:(id)sender {
+    if (_isExecuting || _isScanning) return;
+    [self cancelActiveTasks];
+    _currentDrillPath = nil;
+    _statusBar.hidden = YES;
+    [self clearResult];
+    [self layoutAll:_root.bounds.size];
+    NSUInteger generation = _viewGeneration;
+    NSString *volume = [self selectedVolumePath];
+    NSString *path = [self cachedScanPath];
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
+        if (!data.length || data.length > 8 * 1024 * 1024) return;
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (!MPScanMatchesVolume(obj, volume) || [obj[@"drill_path"] isKindOfClass:NSString.class]) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MPDiskScanWindowController *s = weakSelf;
+            if (!s || s->_viewGeneration != generation) return;
+            [s applyScanResult:obj preliminary:NO];
+            s->_headlineLbl.stringValue = @"历史快照 · 重新扫描后才能处理文件";
+        });
+    });
 }
 
 #pragma mark - Scan Execution (NDJSON Streaming + Live Agent Trace)
 
 - (void)handleScanButtonClick {
+    if (_isExecuting) return;
     if (_isScanning) {
         [self cancelActiveTasks];
         _scanBtn.title = @"开始扫盘";
         _scanBtn.tintColor = SC_RGB(0.16, 0.78, 0.92, 1);
-        _statusLbl.stringValue = @"已停止本次扫盘";
+        _statusLbl.stringValue = @"已停止本次扫盘，当前预览只读";
+        _subLbl.stringValue = @"扫描已停止";
         _progressBar.hidden = YES;
         return;
     }
@@ -1430,6 +1508,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 }
 
 - (void)startScanWithDrillPath:(nullable NSString *)drillPath {
+    if (_isExecuting || _isScanning) return;
     [self cancelActiveTasks];
 
     NSString *py = [self resolvePythonPath];
@@ -1441,7 +1520,10 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         return;
     }
 
+    [self clearResult];
     _isScanning = YES;
+    _volumePopup.enabled = _modelPopup.enabled = NO;
+    _headlineLbl.stringValue = @"正在读取本机文件信息…";
     _currentDrillPath = [drillPath copy];
     [_traceLines removeAllObjects];
     _traceExpanded = YES;
@@ -1454,7 +1536,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     _progressBar.hidden = NO;
     _progressBar.doubleValue = 4.0;
     _statusLbl.stringValue = drillPath ? [NSString stringWithFormat:@"正在深入透视 %@…", drillPath]
-                                       : @"正在构建 100% APFS 容器账本与安全护栏…";
+                                       : @"正在统计文件占用与磁盘容量…";
     [self layoutAll:_root.bounds.size];
 
     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
@@ -1471,101 +1553,46 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:py];
     task.arguments = args;
-    NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:[NSProcessInfo processInfo].environment];
-    env[@"PATH"] = @"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-    env[@"PYTHONUNBUFFERED"] = @"1";
-    task.environment = env;
-
-    NSPipe *outPipe = [NSPipe pipe];
-    NSPipe *errPipe = [NSPipe pipe];
-    task.standardOutput = outPipe;
-    task.standardError = errPipe;
-    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
-    _stdoutBuffer = [NSMutableData data];
     _scanTask = task;
-
+    NSString *volume = [self selectedVolumePath];
     __weak __typeof__(self) weakSelf = self;
-    outPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *fh) {
-        NSData *chunk = fh.availableData;
-        if (!chunk.length) { fh.readabilityHandler = nil; return; }
-        MPDiskScanWindowController *s = weakSelf; if (!s) return;
-        dispatch_async(s->_ioQueue, ^{
-            [s->_stdoutBuffer appendData:chunk];
-            [s drainStdoutLines];
-        });
-    };
-
-    task.terminationHandler = ^(NSTask *finished) {
-        NSData *errData = [errPipe.fileHandleForReading readDataToEndOfFileAndReturnError:NULL];
-        NSString *errStr = errData.length ? [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] : @"";
-        dispatch_async(dispatch_get_main_queue(), ^{
-            MPDiskScanWindowController *s = weakSelf;
-            if (!s || s->_scanTask != finished) return;
-            outPipe.fileHandleForReading.readabilityHandler = nil;
-            s->_scanTask = nil;
-            s->_isScanning = NO;
-            s->_scanBtn.title = @"重新扫盘";
-            s->_scanBtn.tintColor = SC_RGB(0.16, 0.78, 0.92, 1);
-            s->_progressBar.hidden = YES;
-            if (s->_traceLines.count > 0) {
-                /* Collapse trace neatly once scan finishes so items have max viewport */
-                s->_traceExpanded = NO;
-                s->_traceToggleBtn.title = @"展开轨迹";
-            }
-            if (finished.terminationStatus != 0) {
-                s->_statusBar.hidden = NO;
-                NSString *brief = errStr.length > 160 ? [errStr substringToIndex:160] : errStr;
-                s->_statusLbl.stringValue = [NSString stringWithFormat:@"扫盘异常结束：%@", brief.length ? brief : @"已取消"];
-            } else if (!s->_currentDrillPath.length) {
-                s->_statusBar.hidden = YES;
-            } else {
-                s->_backToRootBtn.hidden = NO;
-                s->_statusLbl.stringValue = [NSString stringWithFormat:@"当前深入透视：%@", s->_currentDrillPath];
-            }
-            [s layoutAll:s->_root.bounds.size];
-        });
-    };
-
-    NSError *launchErr = nil;
-    if (![task launchAndReturnError:&launchErr]) {
-        _isScanning = NO; _scanTask = nil;
-        _scanBtn.title = @"开始扫盘";
-        _progressBar.hidden = YES;
-        _statusLbl.stringValue = [NSString stringWithFormat:@"启动扫盘引擎失败：%@", launchErr.localizedDescription ?: @""];
-    }
-}
-
-/* _ioQueue */
-- (void)drainStdoutLines {
-    const uint8_t nl = '\n';
-    NSData *nlData = [NSData dataWithBytes:&nl length:1];
-    while (YES) {
-        NSRange r = [_stdoutBuffer rangeOfData:nlData options:0 range:NSMakeRange(0, _stdoutBuffer.length)];
-        if (r.location == NSNotFound) break;
-        NSData *lineData = [_stdoutBuffer subdataWithRange:NSMakeRange(0, r.location)];
-        [_stdoutBuffer replaceBytesInRange:NSMakeRange(0, r.location + 1) withBytes:NULL length:0];
-        if (!lineData.length) continue;
-
-        NSDictionary *evt = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:NULL];
-        if (![evt isKindOfClass:[NSDictionary class]]) continue;
+    MPLaunchJSONTask(task, nil, ^(NSDictionary *evt) {
+        MPDiskScanWindowController *s = weakSelf;
+        if (!s || s->_scanTask != task) return;
         NSString *kind = evt[@"event"];
-        if ([kind isEqualToString:@"progress"]) {
-            double pct = [evt[@"percent"] doubleValue];
-            NSString *msg = [evt[@"message"] isKindOfClass:[NSString class]] ? evt[@"message"] : @"";
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self->_progressBar.doubleValue = pct;
-                if (msg.length) self->_statusLbl.stringValue = msg;
-            });
-        } else if ([kind isEqualToString:@"preliminary"]) {
-            NSDictionary *data = [evt[@"data"] isKindOfClass:[NSDictionary class]] ? evt[@"data"] : nil;
-            if (data) dispatch_async(dispatch_get_main_queue(), ^{ [self applyScanResult:data preliminary:YES]; });
-        } else if ([kind isEqualToString:@"agent_trace"]) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self appendAgentTraceEvent:evt]; });
-        } else if ([kind isEqualToString:@"result"]) {
-            NSDictionary *data = [evt[@"data"] isKindOfClass:[NSDictionary class]] ? evt[@"data"] : nil;
-            if (data) dispatch_async(dispatch_get_main_queue(), ^{ [self applyScanResult:data preliminary:NO]; });
+        if ([kind isEqual:@"progress"]) {
+            s->_progressBar.doubleValue = [evt[@"percent"] doubleValue];
+            if ([evt[@"message"] isKindOfClass:NSString.class]) s->_statusLbl.stringValue = evt[@"message"];
+        } else if ([kind isEqual:@"preliminary"] && ![[s selectedModelId] isEqual:@"rules-only"] && MPScanMatchesVolume(evt[@"data"], volume)) {
+            [s applyScanResult:evt[@"data"] preliminary:YES];
+        } else if ([kind isEqual:@"agent_trace"]) {
+            [s appendAgentTraceEvent:evt];
         }
-    }
+    }, ^(NSDictionary *res, NSString *problem) {
+        MPDiskScanWindowController *s = weakSelf;
+        if (!s || s->_scanTask != task) return;
+        s->_scanTask = nil;
+        s->_isScanning = NO;
+        s->_volumePopup.enabled = s->_modelPopup.enabled = YES;
+        s->_scanBtn.title = @"重新扫盘";
+        s->_scanBtn.tintColor = SC_RGB(0.16, 0.78, 0.92, 1);
+        s->_progressBar.hidden = YES;
+        s->_traceExpanded = NO;
+        s->_traceToggleBtn.title = @"展开轨迹";
+        if (problem || !MPScanMatchesVolume(res, volume)) {
+            s->_statusBar.hidden = NO;
+            s->_statusLbl.stringValue = [NSString stringWithFormat:@"扫盘未完成，%@", problem ?: @"结果与所选卷不符"];
+            s->_subLbl.stringValue = @"未完成的扫描仅供预览";
+        } else {
+            s->_resultIsLive = YES;
+            [s applyScanResult:res preliminary:NO];
+            s->_statusBar.hidden = !drillPath.length && !res[@"cache_error"];
+            s->_backToRootBtn.hidden = !drillPath.length;
+            s->_statusLbl.stringValue = res[@"cache_error"] ? @"未能保存本地缓存，仍可导出本次结果" :
+                [NSString stringWithFormat:@"当前目录 %@", drillPath ?: volume];
+        }
+        [s layoutAll:s->_root.bounds.size];
+    });
 }
 
 - (void)appendAgentTraceEvent:(NSDictionary *)evt {
@@ -1599,7 +1626,8 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 
     /* Populate trace strip if loaded from cached JSON */
     NSArray *traceArr = [res[@"agent_trace"] isKindOfClass:[NSArray class]] ? res[@"agent_trace"] : @[];
-    if (!prelim && traceArr.count > 0 && _traceLines.count == 0) {
+    if (!prelim && traceArr.count > 0) {
+        [_traceLines removeAllObjects];
         for (NSDictionary *t in traceArr) {
             if ([t[@"kind"] isEqualToString:@"thought"]) {
                 [_traceLines addObject:[NSString stringWithFormat:@"🧠 思考：%@", t[@"message"] ?: @""]];
@@ -1621,13 +1649,20 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     NSDictionary *ai = [res[@"ai"] isKindOfClass:[NSDictionary class]] ? res[@"ai"] : @{};
 
     if (prelim) {
-        _subLbl.stringValue = [NSString stringWithFormat:@"剩 %@  ·  本地 APFS 账本已就绪（%.1fs），Agent 正在拆解黑盒…",
+        _subLbl.stringValue = [NSString stringWithFormat:@"剩 %@  ·  本地预览（%.1fs）· 正在分析…",
                                vol[@"avail_human"] ?: @"", [res[@"scan_ms"] doubleValue] / 1000.0];
     } else {
         NSString *modelUsed = [ai[@"model_used"] isKindOfClass:[NSString class]] ? ai[@"model_used"] : @"Gemini";
         double totalSec = [res[@"total_ms"] doubleValue] / 1000.0;
         NSString *genAt = [res[@"generated_at"] isKindOfClass:[NSString class]] ? res[@"generated_at"] : @"";
-        if (genAt.length >= 16) genAt = [[genAt substringWithRange:NSMakeRange(5, 11)] stringByReplacingOccurrencesOfString:@"T" withString:@" "];
+        NSDate *date = [[[NSISO8601DateFormatter alloc] init] dateFromString:genAt];
+        if (date) {
+            NSDateFormatter *df = [[NSDateFormatter alloc] init];
+            df.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+            df.timeZone = [NSTimeZone timeZoneWithName:@"Asia/Shanghai"];
+            df.dateFormat = @"MM-dd HH:mm '北京时间'";
+            genAt = [df stringFromDate:date];
+        }
         _subLbl.stringValue = [NSString stringWithFormat:@"剩 %@  ·  %@  ·  %ld轮/%ld探针  ·  %.1fs  ·  %@",
                                vol[@"avail_human"] ?: @"", modelUsed,
                                (long)[ai[@"turns"] integerValue], (long)[ai[@"tools_called"] integerValue],
@@ -1644,13 +1679,21 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     _cardProtected.valueLabel.stringValue = stats[@"protected_human"] ?: @"0 B";
     _cardProtected.subLabel.stringValue = [NSString stringWithFormat:@"%ld 项", (long)[stats[@"protected_count"] integerValue]];
 
-    _selectAllSafeBtn.hidden = ([stats[@"safe_count"] integerValue] == 0);
+    _selectAllSafeBtn.hidden = YES;
     _headlineLbl.stringValue = [NSString stringWithFormat:@"✦ %@", res[@"headline"] ?: @"扫盘完成"];
     _summaryLbl.stringValue = res[@"summary"] ?: @"";
+    NSDictionary *coverage = res[@"coverage"];
+    if ([coverage[@"partial"] boolValue]) {
+        _headlineLbl.stringValue = [NSString stringWithFormat:@"部分完成 · 已统计 %@/%@ 个候选，超时 %@，未开始 %@，读取异常 %ld 次",
+                                    coverage[@"completed"], coverage[@"candidates"], coverage[@"truncated"],
+                                    coverage[@"not_started"], (long)([coverage[@"errors"] integerValue] +
+                                    [coverage[@"discovery_errors"] integerValue])];
+    }
 
     /* Index all selectable items & surgical sub_items for batch simulator */
     [_selectableByPath removeAllObjects];
     for (NSDictionary *it in items) {
+        if (!_resultIsLive) break;
         if (![it isKindOfClass:[NSDictionary class]]) continue;
         NSString *p = it[@"path"];
         if (p.length && [it[@"can_trash"] boolValue]) _selectableByPath[p] = it;
@@ -1661,6 +1704,8 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         }
     }
 
+    for (NSDictionary *row in _selectableByPath.allValues)
+        if ([row[@"tier"] isEqual:@"safe"]) { _selectAllSafeBtn.hidden = NO; break; }
     [self rebuildPrescriptions];
     [self updateBatchBar];
     [self layoutAll:_root.bounds.size];
@@ -1689,7 +1734,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         NSString *actType = pr[@"action_type"] ?: @"info";
         NSString *btnTitle = pr[@"target_label"] ?: @"";
         CGFloat btnW = btnTitle.length ? 108.0 : 0.0;
-        if (btnW > 0) {
+        if (btnW > 0 && _resultIsLive) {
             MPScanPillButton *btn = [[MPScanPillButton alloc] initWithTitle:btnTitle
                                                                        tint:SC_RGB(0.98, 0.72, 0.22, 1)
                                                                      filled:[pr[@"severity"] isEqualToString:@"high"]];
@@ -1718,12 +1763,11 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 }
 
 - (void)selectAllSafeItems {
-    NSArray *items = [_currentResult[@"items"] isKindOfClass:[NSArray class]] ? _currentResult[@"items"] : @[];
-    for (NSDictionary *it in items) {
-        NSString *p = it[@"path"];
-        if (p.length && [it[@"tier"] isEqualToString:@"safe"] && [it[@"can_trash"] boolValue] && !_doneStatuses[p]) {
-            [_selectedPaths addObject:p];
-        }
+    if (!_resultIsLive || _isExecuting) return;
+    [_selectedPaths removeAllObjects];
+    for (NSString *path in _selectableByPath) {
+        if ([_selectableByPath[path][@"tier"] isEqual:@"safe"] && !_doneStatuses[path])
+            [_selectedPaths addObject:path];
     }
     [self updateBatchBar];
     [self rebuildItemList];
@@ -1742,11 +1786,8 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
         NSDictionary *d = _selectableByPath[p];
         if (d && !_doneStatuses[p]) selBytes += [d[@"physical_bytes"] longLongValue];
     }
-    int64_t curFree = [_currentResult[@"volume"][@"avail_bytes"] longLongValue];
-    int64_t projFree = curFree + selBytes;
-    _batchInfoLbl.stringValue = [NSString stringWithFormat:@"已选 %lu 项 (+%@)  ·  移入并清空废纸篓后主盘可用：%@ ➔ %@",
-                                 (unsigned long)_selectedPaths.count, SCFmtBytes(selBytes),
-                                 SCFmtBytes(curFree), SCFmtBytes(projFree)];
+    _batchInfoLbl.stringValue = [NSString stringWithFormat:@"已选 %lu 项 · 占用约 %@ · 移入废纸篓不会立即释放空间",
+                                 (unsigned long)_selectedPaths.count, SCFmtBytes(selBytes)];
     BOOL wasHidden = _batchBar.hidden;
     _batchBar.hidden = NO;
     if (wasHidden) [self layoutAll:_root.bounds.size];
@@ -1767,6 +1808,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 
         MPScanItemCard *card = [[MPScanItemCard alloc] initWithItem:item
                                                               width:listW - 4.0
+                                                       allowActions:_resultIsLive
                                                        doneStatuses:_doneStatuses
                                                       selectedPaths:_selectedPaths
                                                      onToggleSelect:^(NSString *p, BOOL sel) {
@@ -1797,7 +1839,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 
     if (shown == 0) {
         NSTextField *empty = SCMakeLabel(SC_Font(12.0, NSFontWeightRegular), SC_W(0.45), NSTextAlignmentCenter, NO);
-        empty.stringValue = _currentResult ? @"该分类下没有命中项目" : @"点击右上角「开始扫盘」即可启动 v3.0 多轮 Agent 智能分析";
+        empty.stringValue = _currentResult ? @"该分类下没有命中项目" : @"点击右上角「开始扫盘」即可启动 v3.1 多轮 Agent 智能分析";
         empty.frame = NSMakeRect(0, 60, listW, 20);
         [_listDocView addSubview:empty];
         y = 120.0;
@@ -1826,78 +1868,80 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 #pragma mark - Actions: Single & Batch Reversible Trash
 
 - (void)confirmAndTrashItem:(NSDictionary *)item {
-    NSString *path = item[@"path"] ?: @"";
-    NSString *name = item[@"display_name"] ?: item[@"name"] ?: path.lastPathComponent;
-    NSString *sizeHuman = item[@"size_human"] ?: @"";
-    NSDictionary *safety = [item[@"safety"] isKindOfClass:[NSDictionary class]] ? item[@"safety"] : @{};
-    if (!path.length || [safety[@"hard_protected"] boolValue] ||
-        [path hasPrefix:@"/System"] || [path hasPrefix:@"/Library/"] || [path hasPrefix:@"/private/"]) return;
-
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = [NSString stringWithFormat:@"移入废纸篓：%@（%@）", name, sizeHuman];
-    alert.informativeText = [NSString stringWithFormat:@"路径：%@\n\n采用 macOS 标准废纸篓机制（随时可还原）。提示：移入废纸篓不会立刻增加 APFS 可用空间，确认无误后清空废纸篓即可立刻腾出 %@。", path, sizeHuman];
-    [alert addButtonWithTitle:@"移入废纸篓"];
-    [alert addButtonWithTitle:@"取消"];
-
-    __weak __typeof__(self) weakSelf = self;
-    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse resp) {
-        if (resp != NSAlertFirstButtonReturn) return;
-        MPDiskScanWindowController *s = weakSelf; if (!s) return;
-        NSError *err = nil;
-        BOOL ok = [[NSFileManager defaultManager] trashItemAtURL:[NSURL fileURLWithPath:path] resultingItemURL:nil error:&err];
-        if (ok) {
-            s->_doneStatuses[path] = @"已移废纸篓";
-            [s->_selectedPaths removeObject:path];
-            [s updateBatchBar];
-            [s rebuildItemList];
-            [s showTransientNotice:[NSString stringWithFormat:@"✓ 已将「%@」(%@) 移入废纸篓（清空废纸篓后立刻释放物理空间）", name, sizeHuman]];
-        } else {
-            [s showTransientNotice:[NSString stringWithFormat:@"移入废纸篓失败：%@", err.localizedDescription ?: @"权限不足或正在占用"]];
-        }
-    }];
+    NSString *path = item[@"path"];
+    if (path.length && _selectableByPath[path] == item) [self confirmTrashPaths:@[path]];
 }
 
 - (void)executeBatchTrash {
-    NSArray<NSString *> *paths = [_selectedPaths allObjects];
-    if (!paths.count) return;
-    int64_t totalB = 0;
-    for (NSString *p in paths) totalB += [_selectableByPath[p][@"physical_bytes"] longLongValue];
+    [self confirmTrashPaths:[_selectedPaths.allObjects sortedArrayUsingSelector:@selector(compare:)]];
+}
 
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = [NSString stringWithFormat:@"批量移入废纸篓（共 %lu 项，合计 %@）", (unsigned long)paths.count, SCFmtBytes(totalB)];
-    alert.informativeText = @"全部走 macOS 废纸篓（可随时还原）。移入后点击「打开废纸篓」检查并清空，即可立刻释放真实 APFS 空间。";
-    [alert addButtonWithTitle:@"确认全部移入废纸篓"];
+- (void)confirmTrashPaths:(NSArray<NSString *> *)paths {
+    if (!_resultIsLive || _isExecuting || _isScanning || !paths.count) return;
+    NSMutableArray *items = [NSMutableArray array];
+    int64_t bytes = 0;
+    for (NSString *path in paths) {
+        NSDictionary *item = _selectableByPath[path];
+        if (![item[@"can_trash"] boolValue] || _doneStatuses[path]) return;
+        bytes += [item[@"physical_bytes"] longLongValue];
+        [items addObject:item];
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = [NSString stringWithFormat:@"将 %lu 项移入废纸篓？（约 %@）",
+                         (unsigned long)items.count, SCFmtBytes(bytes)];
+    alert.informativeText = @"移入不会立即释放空间。已更换或修改的项目将跳过，请先检查下面的路径。";
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 420, MIN(180, 44 + 19 * paths.count))];
+    scroll.hasVerticalScroller = YES;
+    NSTextView *text = [[NSTextView alloc] initWithFrame:scroll.bounds];
+    text.editable = NO;
+    text.string = [paths componentsJoinedByString:@"\n"];
+    scroll.documentView = text;
+    alert.accessoryView = scroll;
     [alert addButtonWithTitle:@"取消"];
-
+    [alert addButtonWithTitle:@"移入废纸篓"];
+    NSUInteger generation = _viewGeneration;
     __weak __typeof__(self) weakSelf = self;
-    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse resp) {
-        if (resp != NSAlertFirstButtonReturn) return;
-        MPDiskScanWindowController *s = weakSelf; if (!s) return;
-        NSInteger okCount = 0, failCount = 0;
-        for (NSString *p in paths) {
-            if ([p hasPrefix:@"/System"] || [p hasPrefix:@"/Library/"] || [p hasPrefix:@"/private/"]) continue;
-            NSError *err = nil;
-            if ([[NSFileManager defaultManager] trashItemAtURL:[NSURL fileURLWithPath:p] resultingItemURL:nil error:&err]) {
-                s->_doneStatuses[p] = @"已移废纸篓";
-                [s->_selectedPaths removeObject:p];
-                okCount++;
-            } else {
-                failCount++;
+    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
+        MPDiskScanWindowController *s = weakSelf;
+        if (!s || response != NSAlertSecondButtonReturn || generation != s->_viewGeneration || s->_isExecuting) return;
+        [s setExecuting:YES];
+        s->_statusBar.hidden = NO;
+        s->_statusLbl.stringValue = @"正在逐项核对文件并移入废纸篓…";
+        [s layoutAll:s->_root.bounds.size];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSMutableArray *done = [NSMutableArray array];
+            NSMutableArray *failed = [NSMutableArray array];
+            for (NSDictionary *item in items) {
+                NSString *path = item[@"path"];
+                NSError *error = nil;
+                if (MPScanItemUnchanged(item) &&
+                    [[NSFileManager defaultManager] trashItemAtURL:[NSURL fileURLWithPath:path]
+                                                 resultingItemURL:nil error:&error]) {
+                    [done addObject:path];
+                } else {
+                    [failed addObject:[NSString stringWithFormat:@"%@  %@", path, error.localizedDescription ?: @"项目已变化，请重新扫描"]];
+                }
             }
-        }
-        [s updateBatchBar];
-        [s rebuildItemList];
-        [s showTransientNotice:[NSString stringWithFormat:@"✓ 批量完成：成功移入废纸篓 %ld 项%@",
-                                (long)okCount, failCount ? [NSString stringWithFormat:@"（%ld 项失败）", (long)failCount] : @"（清空废纸篓即可释放空间）"]];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [s setExecuting:NO];
+                for (NSString *path in done) {
+                    s->_doneStatuses[path] = @"已移废纸篓";
+                    [s->_selectedPaths removeObject:path];
+                }
+                [s updateBatchBar];
+                [s rebuildItemList];
+                [s showTransientNotice:[NSString stringWithFormat:@"已移入废纸篓 %lu 项，跳过或失败 %lu 项%@",
+                     (unsigned long)done.count, (unsigned long)failed.count, failed.count ? @"，悬停查看原因" : @""]];
+                s->_statusLbl.toolTip = [failed componentsJoinedByString:@"\n"];
+            });
+        });
     }];
 }
 
 #pragma mark - Actions: Atomic External Drive Offload (ditto + SHA-256 + Ledger)
 
 - (void)confirmAndOffloadItem:(NSDictionary *)item {
-    if (_isExecuting || _isScanning) return;
+    if (!_resultIsLive || _isExecuting || _isScanning || ![item[@"can_offload"] boolValue]) return;
     NSString *srcPath = item[@"path"] ?: @"";
     NSString *name = item[@"display_name"] ?: item[@"name"] ?: srcPath.lastPathComponent;
     NSString *sizeH = item[@"size_human"] ?: @"";
@@ -1910,8 +1954,8 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = [NSString stringWithFormat:@"安全无损搬移至外接盘：%@（%@）", name, sizeH];
-    alert.informativeText = @"执行协议：ditto 保留全部元数据跨盘拷贝 → 文件数/字节数 + SHA-256 完整性校验 → 写入回滚台账 → 100% 一致后才把主盘原件移入废纸篓（零丢失风险）。";
+    alert.messageText = [NSString stringWithFormat:@"搬移至外接盘：%@（%@）", name, sizeH];
+    alert.informativeText = [NSString stringWithFormat:@"%@\n\n使用 ditto 拷贝，核对路径、软链目标及每个普通文件内容的 SHA-256。登记台账后，原件移入废纸篓。请确认副本可用后再清空。", srcPath];
 
     NSPopUpButton *volPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 280, 26) pullsDown:NO];
     NSString *recVol = item[@"recommended_volume"] ?: @"";
@@ -1923,105 +1967,80 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     }
     [volPop selectItemAtIndex:defaultIdx];
     alert.accessoryView = volPop;
-    [alert addButtonWithTitle:@"开始校验搬移"];
     [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:@"开始校验搬移"];
+    NSUInteger generation = _viewGeneration;
 
     __weak __typeof__(self) weakSelf = self;
     [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse resp) {
-        if (resp != NSAlertFirstButtonReturn) return;
+        MPDiskScanWindowController *s = weakSelf;
+        if (!s || resp != NSAlertSecondButtonReturn || generation != s->_viewGeneration) return;
         NSInteger idx = volPop.indexOfSelectedItem;
         if (idx < 0 || (NSUInteger)idx >= extVols.count) return;
         NSString *tvol = extVols[(NSUInteger)idx][@"path"];
-        [weakSelf runOffloadSource:srcPath targetVolume:tvol displayName:name];
+        [s runOffloadItem:item targetVolume:tvol displayName:name];
     }];
 }
 
-- (void)runOffloadSource:(NSString *)src targetVolume:(NSString *)tvol displayName:(NSString *)name {
+- (void)runOffloadItem:(NSDictionary *)item targetVolume:(NSString *)tvol displayName:(NSString *)name {
+    if (_isExecuting || _isScanning || !_resultIsLive) return;
+    NSString *src = item[@"path"];
     NSString *py = [self resolvePythonPath];
-    NSString *execScript = [self resolveScriptNamed:@"safe_executor.py"];
-    if (!py || !execScript) return;
-
-    _isExecuting = YES;
+    NSString *script = [self resolveScriptNamed:@"safe_executor.py"];
+    if (!py || !script || ![item[@"identity"] isKindOfClass:NSDictionary.class]) {
+        [self showTransientNotice:@"缺少执行程序或文件标识，请检查安装并重新扫描"];
+        return;
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:item[@"identity"] options:0 error:NULL];
+    NSString *ident = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!ident.length) return;
+    [self setExecuting:YES];
     _statusBar.hidden = NO;
     _backToRootBtn.hidden = YES;
     _progressBar.hidden = NO;
     _progressBar.doubleValue = 5.0;
-    _statusLbl.stringValue = [NSString stringWithFormat:@"正在安全搬移「%@」至 %@…", name, tvol.lastPathComponent];
+    _statusLbl.stringValue = [NSString stringWithFormat:@"正在搬移「%@」至 %@…", name, tvol.lastPathComponent];
     [self layoutAll:_root.bounds.size];
-
-    NSTask *task = [[NSTask alloc] init];
+    NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:py];
-    task.arguments = @[ execScript, @"offload", @"--source", src, @"--target-volume", tvol, @"--stream-progress" ];
-    NSPipe *outPipe = [NSPipe pipe];
-    task.standardOutput = outPipe;
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
-    _execStdoutBuffer = [NSMutableData data];
+    task.arguments = @[script, @"offload", @"--source", src, @"--target-volume", tvol,
+                       @"--identity", ident, @"--stream-progress"];
     _execTask = task;
-
     __weak __typeof__(self) weakSelf = self;
-    outPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *fh) {
-        NSData *chunk = fh.availableData;
-        if (!chunk.length) { fh.readabilityHandler = nil; return; }
-        MPDiskScanWindowController *s = weakSelf; if (!s) return;
-        dispatch_async(s->_ioQueue, ^{
-            [s->_execStdoutBuffer appendData:chunk];
-            const uint8_t nl = '\n';
-            NSData *nlData = [NSData dataWithBytes:&nl length:1];
-            while (YES) {
-                NSRange r = [s->_execStdoutBuffer rangeOfData:nlData options:0 range:NSMakeRange(0, s->_execStdoutBuffer.length)];
-                if (r.location == NSNotFound) break;
-                NSData *ld = [s->_execStdoutBuffer subdataWithRange:NSMakeRange(0, r.location)];
-                [s->_execStdoutBuffer replaceBytesInRange:NSMakeRange(0, r.location + 1) withBytes:NULL length:0];
-                NSDictionary *ev = [NSJSONSerialization JSONObjectWithData:ld options:0 error:NULL];
-                if (![ev isKindOfClass:[NSDictionary class]]) continue;
-                if ([ev[@"event"] isEqualToString:@"progress"]) {
-                    double pct = [ev[@"percent"] doubleValue];
-                    NSString *msg = ev[@"message"] ?: @"";
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        s->_progressBar.doubleValue = pct;
-                        if (msg.length) s->_statusLbl.stringValue = msg;
-                    });
-                } else if ([ev[@"event"] isEqualToString:@"result"]) {
-                    NSDictionary *d = ev[@"data"];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if ([d[@"ok"] boolValue]) {
-                            s->_doneStatuses[src] = @"已搬外接盘";
-                            [s->_selectedPaths removeObject:src];
-                            [s updateBatchBar];
-                            [s rebuildItemList];
-                            s->_statusLbl.stringValue = [NSString stringWithFormat:@"✓ 已校验搬移至 %@（原件已入废纸篓，清空即可释出 %@）",
-                                                         d[@"destination"] ?: tvol, d[@"size_human"] ?: @""];
-                        } else {
-                            s->_statusLbl.stringValue = [NSString stringWithFormat:@"搬移中断：%@", d[@"error"] ?: @"未知错误"];
-                        }
-                    });
-                }
-            }
-        });
-    };
-
-    task.terminationHandler = ^(NSTask *finished) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            MPDiskScanWindowController *s = weakSelf;
-            if (!s || s->_execTask != finished) return;
-            outPipe.fileHandleForReading.readabilityHandler = nil;
-            s->_execTask = nil;
-            s->_isExecuting = NO;
-            s->_progressBar.hidden = YES;
-        });
-    };
-    [task launchAndReturnError:NULL];
+    MPLaunchJSONTask(task, nil, ^(NSDictionary *evt) {
+        MPDiskScanWindowController *s = weakSelf;
+        if (!s || s->_execTask != task || ![evt[@"event"] isEqual:@"progress"]) return;
+        s->_progressBar.doubleValue = [evt[@"percent"] doubleValue];
+        s->_statusLbl.stringValue = evt[@"message"] ?: @"";
+    }, ^(NSDictionary *d, NSString *problem) {
+        MPDiskScanWindowController *s = weakSelf;
+        if (!s || s->_execTask != task) return;
+        [s setExecuting:NO];
+        s->_execTask = nil;
+        s->_progressBar.hidden = YES;
+        if (!problem && [d[@"ok"] boolValue]) {
+            s->_doneStatuses[src] = @"已搬外接盘";
+            [s->_selectedPaths removeObject:src];
+            [s updateBatchBar];
+            [s rebuildItemList];
+            s->_statusLbl.stringValue = d[@"warning"] ?: [NSString stringWithFormat:@"已校验 %@ 个文件并搬移到 %@",
+                                                           d[@"verified_sha256_count"], d[@"destination"]];
+        } else {
+            s->_statusLbl.stringValue = [NSString stringWithFormat:@"搬移中断，%@", problem ?: d[@"error"] ?: @"未完成"];
+        }
+        s->_statusLbl.toolTip = [NSString stringWithFormat:@"%@\n%@", s->_statusLbl.stringValue, d[@"destination"] ?: @""];
+        [s layoutAll:s->_root.bounds.size];
+    });
 }
 
 #pragma mark - Actions: Whitelisted Official CLI & Root-Cause Prescriptions
 
 - (void)confirmAndRunSafeCommand:(NSString *)cmdId display:(NSString *)cmdDisp {
-    if (!cmdId.length || _isExecuting) return;
+    if (!cmdId.length || _isExecuting || _isScanning || !_resultIsLive) return;
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = @"执行官方安全清理命令";
-    alert.informativeText = [NSString stringWithFormat:@"命令：%@\n\n该命令属于白名单只清缓存/无效快照指令，不会触碰用户个人文件。执行完成后自动回报真实释放空间。", cmdDisp ?: cmdId];
+    alert.messageText = @"确认执行清理命令";
+    alert.informativeText = [NSString stringWithFormat:@"命令：%@\n\n此命令可能移除缓存、不可用模拟器或本地快照，无法通过废纸篓撤销。", cmdDisp ?: cmdId];
     [alert addButtonWithTitle:@"立即执行"];
     [alert addButtonWithTitle:@"取消"];
 
@@ -2033,6 +2052,7 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 }
 
 - (void)handlePrescriptionAction:(NSDictionary *)pr {
+    if (!_resultIsLive || _isScanning || _isExecuting) return;
     NSString *act = pr[@"action_type"] ?: @"";
     if ([act isEqualToString:@"open_trash"]) {
         NSString *tp = [NSHomeDirectory() stringByAppendingPathComponent:@".Trash"];
@@ -2065,43 +2085,28 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 - (void)runExecutorArgs:(NSArray<NSString *> *)execArgs busyMsg:(NSString *)busyMsg {
     NSString *py = [self resolvePythonPath];
     NSString *execScript = [self resolveScriptNamed:@"safe_executor.py"];
-    if (!py || !execScript || _isExecuting) return;
-
-    _isExecuting = YES;
+    if (!py || !execScript || _isExecuting || _isScanning || !_resultIsLive) return;
+    [self setExecuting:YES];
     _statusBar.hidden = NO;
     _progressBar.hidden = YES;
     _statusLbl.stringValue = busyMsg;
     [self layoutAll:_root.bounds.size];
-
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:py];
+    task.arguments = [@[execScript] arrayByAddingObjectsFromArray:execArgs];
+    _execTask = task;
     __weak __typeof__(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSTask *t = [[NSTask alloc] init];
-        t.executableURL = [NSURL fileURLWithPath:py];
-        NSMutableArray *allArgs = [NSMutableArray arrayWithObject:execScript];
-        [allArgs addObjectsFromArray:execArgs];
-        t.arguments = allArgs;
-        NSPipe *p = [NSPipe pipe];
-        t.standardOutput = p;
-        t.standardError = [NSFileHandle fileHandleWithNullDevice];
-        t.standardInput = [NSFileHandle fileHandleWithNullDevice];
-        [t launchAndReturnError:NULL];
-        NSData *d = [p.fileHandleForReading readDataToEndOfFileAndReturnError:NULL];
-        [t waitUntilExit];
-        NSDictionary *obj = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            MPDiskScanWindowController *s = weakSelf; if (!s) return;
-            s->_isExecuting = NO;
-            if ([obj isKindOfClass:[NSDictionary class]] && [obj[@"ok"] boolValue]) {
-                NSString *msg = obj[@"message"];
-                if (!msg.length) {
-                    msg = [NSString stringWithFormat:@"✓ 执行成功（本次真实释放 %@，当前主盘可用 %@）",
-                           obj[@"reclaimed_human"] ?: @"0 B", obj[@"free_after_human"] ?: @""];
-                }
-                [s showTransientNotice:msg];
-            } else {
-                [s showTransientNotice:[NSString stringWithFormat:@"提示：%@", obj[@"error"] ?: @"执行未完成"]];
-            }
-        });
+    MPLaunchJSONTask(task, nil, nil, ^(NSDictionary *obj, NSString *problem) {
+        MPDiskScanWindowController *s = weakSelf;
+        if (!s || s->_execTask != task) return;
+        s->_execTask = nil;
+        [s setExecuting:NO];
+        if (!problem && [obj[@"ok"] boolValue]) {
+            [s showTransientNotice:obj[@"message"] ?: [NSString stringWithFormat:@"执行完成，主盘可用空间增加 %@，当前可用 %@",
+                                  obj[@"reclaimed_human"] ?: @"0 B", obj[@"free_after_human"] ?: @""]];
+        } else {
+            [s showTransientNotice:problem ?: obj[@"error"] ?: @"执行未完成"];
+        }
     });
 }
 
@@ -2110,10 +2115,12 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 - (void)exportMarkdownReport {
     NSString *py = [self resolvePythonPath];
     NSString *script = [self resolveScriptNamed:@"smart_disk_scan.py"];
-    if (!py || !script || !_currentResult) return;
+    if (!py || !script || !_currentResult || _isScanning) return;
+    NSDictionary *snapshot = _currentResult;
     NSSavePanel *sp = [NSSavePanel savePanel];
-    sp.title = @"导出 MacPulse v3.0 AI 扫盘报告 (.md)";
+    sp.title = @"导出 MacPulse v3.1 AI 扫盘报告 (.md)";
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.timeZone = [NSTimeZone timeZoneWithName:@"Asia/Shanghai"];
     df.dateFormat = @"yyyyMMdd_HHmm";
     sp.nameFieldStringValue = [NSString stringWithFormat:@"MacPulse_v3_AI扫盘报告_%@.md", [df stringFromDate:[NSDate date]]];
     sp.canCreateDirectories = YES;
@@ -2122,18 +2129,16 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     [sp beginSheetModalForWindow:_window completionHandler:^(NSModalResponse resp) {
         if (resp != NSModalResponseOK || !sp.URL.path.length) return;
         NSString *outPath = sp.URL.path;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            NSTask *t = [[NSTask alloc] init];
-            t.executableURL = [NSURL fileURLWithPath:py];
-            t.arguments = @[ script, @"report", @"--md-out", outPath ];
-            [t launchAndReturnError:NULL];
-            [t waitUntilExit];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (t.terminationStatus == 0) {
-                    [weakSelf showTransientNotice:[NSString stringWithFormat:@"✓ 已导出报告：%@", outPath]];
-                    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:outPath] ]];
-                }
-            });
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:py];
+        task.arguments = @[script, @"report", @"--scan-file", @"-", @"--md-out", outPath];
+        MPLaunchJSONTask(task, snapshot, nil, ^(NSDictionary *obj, NSString *problem) {
+            if (problem || ![obj[@"ok"] boolValue]) {
+                [weakSelf showTransientNotice:problem ?: @"报告导出失败"];
+                return;
+            }
+            [weakSelf showTransientNotice:[NSString stringWithFormat:@"已导出报告 %@", outPath]];
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:outPath]]];
         });
     }];
 }
@@ -2147,7 +2152,16 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
 }
 
 - (void)submitFollowUpQuestion {
-    if (_isAsking) return;
+    if (_isAsking || _isExecuting || _isScanning) return;
+    if (!_currentResult || !_exportBtn.enabled) {
+        [self showTransientNotice:@"请先完成扫描"];
+        return;
+    }
+    NSString *model = [self selectedModelId];
+    if ([model isEqualToString:@"rules-only"]) {
+        [self showTransientNotice:@"离线模式不联网。使用在线问答前，请先选择 Gemini 模型。"];
+        return;
+    }
     NSString *q = [_qaInput.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!q.length) return;
 
@@ -2159,47 +2173,28 @@ static CGFloat SCMeasureTextHeight(NSString *text, NSFont *font, CGFloat width) 
     _qaSendBtn.title = @"思考中…";
     _qaSendBtn.enabled = NO;
     _qaAnswerVisible = YES;
-    _qaAnswerText.string = [NSString stringWithFormat:@"提问：%@\n\n正在结合 100%% APFS 账本与 Agent 拆解结果为你分析…", q];
+    _qaAnswerText.string = [NSString stringWithFormat:@"提问：%@\n\n正在分析当前扫描结果…", q];
     [self layoutAll:_root.bounds.size];
 
-    NSString *model = [self selectedModelId];
-    if ([model isEqualToString:@"rules-only"]) model = @"gemini-3.5-flash-lite";
-
-    NSTask *task = [[NSTask alloc] init];
+    NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:py];
-    task.arguments = @[ script, @"ask", @"--model", model, @"--question", q ];
-    NSPipe *outPipe = [NSPipe pipe];
-    task.standardOutput = outPipe;
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+    task.arguments = @[script, @"ask", @"--scan-file", @"-", @"--model", model, @"--question", q];
     _askTask = task;
-
     __weak __typeof__(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if (![task launchAndReturnError:NULL]) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                MPDiskScanWindowController *s = weakSelf; if (!s) return;
-                s->_isAsking = NO; s->_askTask = nil;
-                s->_qaSendBtn.title = @"问 Gemini"; s->_qaSendBtn.enabled = YES;
-                s->_qaAnswerText.string = @"调用失败";
-            });
-            return;
+    MPLaunchJSONTask(task, _currentResult, nil, ^(NSDictionary *obj, NSString *problem) {
+        MPDiskScanWindowController *s = weakSelf;
+        if (!s || s->_askTask != task) return;
+        s->_isAsking = NO;
+        s->_askTask = nil;
+        s->_qaSendBtn.title = @"问 Gemini";
+        s->_qaSendBtn.enabled = YES;
+        if (!problem && [obj[@"ok"] boolValue]) {
+            s->_qaAnswerText.string = [NSString stringWithFormat:@"✦ Gemini (%@) 回复\n%@",
+                                       obj[@"model_used"] ?: model, obj[@"answer"] ?: @""];
+            if ([s->_qaInput.stringValue isEqual:q]) s->_qaInput.stringValue = @"";
+        } else {
+            s->_qaAnswerText.string = [NSString stringWithFormat:@"提问失败，%@", problem ?: obj[@"error"] ?: @"未知错误"];
         }
-        NSData *data = [outPipe.fileHandleForReading readDataToEndOfFileAndReturnError:NULL];
-        [task waitUntilExit];
-        NSDictionary *obj = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            MPDiskScanWindowController *s = weakSelf; if (!s) return;
-            s->_isAsking = NO; s->_askTask = nil;
-            s->_qaSendBtn.title = @"问 Gemini"; s->_qaSendBtn.enabled = YES;
-            if ([obj isKindOfClass:[NSDictionary class]] && [obj[@"ok"] boolValue]) {
-                s->_qaAnswerText.string = [NSString stringWithFormat:@"✦ Gemini (%@) 回复：\n%@",
-                                           obj[@"model_used"] ?: model, obj[@"answer"] ?: @""];
-                s->_qaInput.stringValue = @"";
-            } else {
-                s->_qaAnswerText.string = [NSString stringWithFormat:@"提问失败：%@", obj[@"error"] ?: @"未知错误"];
-            }
-        });
     });
 }
 

@@ -412,7 +412,7 @@ typedef struct {
     MPSettings *_settings;
     CGFloat _cornerRadius;
     const mp_engine_t *_lastEngine;
-    uint64_t _lastSparkTick;
+    uint64_t _cpuHistoryVersion, _netHistoryVersion;
 
     /* background */
     NSVisualEffectView *_effect;
@@ -1602,7 +1602,6 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
 
     /* ---- volume topology (drives layout) ---- */
     const mp_volume_t *root = mp_system_volume(e);
-    if (!root && e->volume_count > 0) root = &e->volumes[0];
     const mp_volume_t *extras[MP_MAX_EXTRA];
     int nExtra = 0;
     for (uint32_t i = 0; i < e->volume_count && nExtra < MP_MAX_EXTRA; i++) {
@@ -1611,8 +1610,6 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
     int footerMode = e->battery.present ? 1 : 0;
 
     BOOL compact = [self isCompact];
-    BOOL sparkTick = (e->tick_count != _lastSparkTick);
-    _lastSparkTick = e->tick_count;
 
     if (compact) {
         if (!_compactBuilt) [self relayout];
@@ -1666,7 +1663,8 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
     MPSetText(_cpuCores, c_cpuCores, buf);
     snprintf(buf, sizeof buf, "%d%%", (int)lroundf(e->cpu.total_pct));
     [_cpuGauge updateProgress:e->cpu.total_pct / 100.0 centerText:buf centerSubtext:"总占用" animated:animated];
-    if (sparkTick) {
+    if (_cpuHistoryVersion != e->cpu.history_version) {
+        _cpuHistoryVersion = e->cpu.history_version;
         [_cpuSpark updateRingBuffer:e->cpu.history length:MP_CPU_HIST_LEN head:e->cpu.hist_head
                               count:e->cpu.hist_count maxValue:100.0];
     }
@@ -1789,7 +1787,8 @@ static float MPRingMax(const float *buf, uint8_t len, uint8_t head, uint8_t coun
     MPSetText(_netRx, c_netRx, buf);
     mp_fmt_speed(e->net.tx_bps, buf, sizeof buf);
     MPSetText(_netTx, c_netTx, buf);
-    if (sparkTick) {
+    if (_netHistoryVersion != e->net.history_version) {
+        _netHistoryVersion = e->net.history_version;
         float mx = MPRingMax(e->net.rx_history, MP_NET_HIST_LEN, e->net.hist_head, e->net.hist_count) * 1.15f;
         if (mx < 65536.0f) mx = 65536.0f;
         [_netSpark updateRingBuffer:e->net.rx_history length:MP_NET_HIST_LEN head:e->net.hist_head

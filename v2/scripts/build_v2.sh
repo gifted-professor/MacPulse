@@ -1,5 +1,5 @@
 #!/bin/bash
-# MacPulse v2.1 build script — pure C11 core + Objective-C AppKit UI.
+# MacPulse v3.1 build script — pure C11 core + Objective-C AppKit UI.
 # SAFETY: this script never deletes anything — no deletion commands of any kind.
 #         Outputs are created with mkdir -p and overwritten in place.
 #
@@ -57,14 +57,24 @@ if [ -n "$ICON_SRC" ]; then
     cp -f "$ICON_SRC" "$APP/Contents/Resources/AppIcon.icns"
     echo "    图标: $ICON_SRC"
 else
-    echo "    警告: 未找到 AppIcon.icns" >&2
+    echo "    从源码生成应用图标"
+    bash scripts/build_icon.sh "$OBJ" "$APP/Contents/Resources/AppIcon.icns"
 fi
 
 if [ -d "scanner" ]; then
+    for module in smart_disk_scan apfs_ledger agent_tools safe_executor scan_tree scan_io offload_checks; do
+        if [ ! -s "scanner/$module.py" ]; then
+            echo "缺少扫描模块 scanner/$module.py" >&2
+            exit 1
+        fi
+    done
     mkdir -p "$APP/Contents/Resources/scanner"
     cp -f scanner/*.py "$APP/Contents/Resources/scanner/"
     chmod +x "$APP/Contents/Resources/scanner/"*.py
-    echo "    扫盘引擎: scanner/*.py (v3.0 Agentic)"
+    echo "    扫盘引擎: scanner/*.py (v3.1)"
+else
+    echo "缺少 scanner 目录" >&2
+    exit 1
 fi
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -89,9 +99,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.0.0</string>
+    <string>3.1.0</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -105,7 +115,8 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 echo "==> Ad-hoc 签名"
 codesign --force --sign - "$APP"
-codesign --verify --strict "$APP" && echo "    签名校验通过"
+codesign --verify --strict "$APP"
+echo "    签名校验通过"
 
 echo "==> 链接依赖 (otool -L)"
 otool -L "$BIN"
