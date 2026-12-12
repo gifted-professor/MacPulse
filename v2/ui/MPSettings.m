@@ -87,7 +87,7 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
         }
 
         double interval = [_defaults doubleForKey:kKeyRefreshInterval];
-        _refreshInterval = interval >= 1.0 ? interval : 2.0;
+        _refreshInterval = interval >= 1.0 ? MIN(interval, 60.0) : 2.0;
 
         NSString *barRaw = [_defaults stringForKey:kKeyMenuBarStyle];
         _menuBarStyle = barRaw ? MPMenuBarFromRaw(barRaw) : MPMenuBarStyleCPUAndRAM;

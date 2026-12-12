@@ -36,7 +36,7 @@ static mp_engine_t g_engine;          /* static storage: zero heap for the engin
 static uint64_t g_samples[ITERS];
 static mach_timebase_info_data_t g_tb;
 static int g_fail = 0;
-static volatile void *g_sink;
+static void *volatile g_sink;
 
 static double ticks_to_us(uint64_t t) {
     return (double)t * (double)g_tb.numer / (double)g_tb.denom / 1000.0;
@@ -63,6 +63,10 @@ static stats_t bench(uint32_t flags, int iters, int warmup) {
     for (int i = 0; i < warmup; i++) mp_tick(&g_engine, flags);
     uint64_t sum = 0;
     for (int i = 0; i < iters; i++) {
+        /* Exercise the actual counter reads even in a tight loop. Separately
+         * use bench_core_delta.c for real 210 ms cadence and short bursts. */
+        if (flags & MP_SAMPLE_CPU_MEM) g_engine.cpu_last_ns = 0;
+        if (flags & MP_SAMPLE_NETWORK) g_engine.net_last_ns = 0;
         uint64_t t0 = mach_absolute_time();
         mp_tick(&g_engine, flags);
         uint64_t t1 = mach_absolute_time();
@@ -231,8 +235,9 @@ static void verify_live(const mp_engine_t *e) {
     check(vols_ok, "every volume matches statfs() and sort order holds");
     printf("  [INFO] %u local browsable volumes detected\n", e->volume_count);
 
-    check(e->nic_count > 0 && e->net.rx_bps >= 0 && e->net.tx_bps >= 0 && e->net.hist_count > 0,
-          "network: active NIC cached and rate committed");
+    check(e->net.hist_count > 0 && e->net.rx_bps >= 0 && e->net.tx_bps >= 0 &&
+          (e->nic_count || (e->net.rx_bps == 0 && e->net.tx_bps == 0)),
+          "network: rate committed, zero when offline");
     check(e->proc_scanned > 0 && e->top_cpu_count == MP_TOP_PROCS && e->top_mem_count == MP_TOP_PROCS,
           "process scan produced Top-5 CPU and Top-5 memory");
     bool sorted = true;
@@ -347,7 +352,7 @@ int main(void) {
     }
 
     /* ---------------- Latency ---------------- */
-    printf("\n== Latency (mach_absolute_time per call, %d warm-up) ==\n", WARMUP);
+    printf("\n== Warm latency (forced rate reads, mach_absolute_time per call, %d warm-up) ==\n", WARMUP);
     stats_t s_cpu  = bench(MP_SAMPLE_CPU_MEM, ITERS, WARMUP);
     stats_t s_net  = bench(MP_SAMPLE_NETWORK, ITERS, WARMUP);
     stats_t s_vol  = bench(MP_SAMPLE_VOLUMES, ITERS, WARMUP);

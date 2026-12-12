@@ -1,40 +1,25 @@
 #!/usr/bin/env python3
-"""
-MacPulse v3.0 — Agentic Disk Optimizer Engine (Gemini Multi-Turn Read-Only Agent).
+"""MacPulse disk inventory, local recommendations and optional Gemini analysis.
 
-Upgrades over v2.2 based on Gemini 4 Carbon's architectural review:
-  1. 100% Zero-Gap APFS Container Ledger (`apfs_ledger.py`): accounts for System,
-     Preboot, VM, Recovery, Update, Top-N items, Long-Tail items, and Snapshots/TCC
-     with < 0.2 GB closure error (eliminates the "missing 123 GB" black hole).
-  2. True Multi-Turn Read-Only Investigation Agent Loop:
-       - Phase 1: Parallel GIL-free APFS scan + immediate `preliminary` UI frame.
-       - Phase 2: Gemini autonomously calls read-only probe tools (`inspect_subtree`,
-         `probe_artifact`, `check_active_locks`, `read_app_config`) to dissect
-         high-value black boxes (`Claude`, `Google`, `~/.slock/agents`, SQLite DBs)
-         and streams live `agent_trace` steps to the UI.
-       - Phase 3: Surgical diagnosis with parent + `sub_items` dissection,
-         authoritative byte verification, deterministic safety clamping, and
-         Root-Cause Prescriptions (AE Disk Cache, macOS screencapture, Trash, Snapshots).
-  3. Zero third-party Python dependencies (100% stdlib), zero destructive operations.
+File block estimates, volume capacity and unmeasured space are distinct.
+The scanner never performs the suggested actions.
 """
 
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 import concurrent.futures
 import datetime as dt
 import hashlib
-import heapq
+import math
 import json
-import multiprocessing
 import os
 import plistlib
 import re
 import shutil
-import stat
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -57,12 +42,17 @@ from agent_tools import (
     tool_read_app_config,
 )
 from safe_executor import SAFE_COMMANDS
+from scan_tree import inventory, is_clone
+from scan_io import BEIJING, atomic_write, json_bytes
+from agent_tools import subtree_result
 
 HOME = Path.home()
 HOME_STR = str(HOME)
 CACHE_DIR = HOME / ".cache" / "macpulse"
 DEFAULT_GATEWAY_URL = os.environ.get("MACPULSE_GEMINI_URL", "http://127.0.0.1:18860")
 DEFAULT_MODEL = "agy/gemini-4-hydrogen"
+
+PROJECTS_DIR = "/Volumes/SN580X/coding"
 
 # Strict hard-protected path roots that must NEVER be offered for whole-folder Trash.
 HARD_PROTECTED_EXACT = {
@@ -126,14 +116,11 @@ HARD_PROTECTED_EXACT = {
     f"{HOME_STR}/Library/Application Support/Cursor",
     f"{HOME_STR}/Library/Application Support/Obsidian",
     f"{HOME_STR}/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev",
-    "/Volumes/SN580X/coding/实验接口",
-    "/Volumes/SN580X/coding/PersonalProject",
-    "/Volumes/SN580X/coding/勿删文件",
-    "/Volumes/SN580X/coding/中台",
 }
 
 # Container directories whose ROOT must not be trashed as a whole (must act on specific surgical sub-items!)
 NO_WHOLE_TRASH_ROOTS = {
+    f"{HOME_STR}/.Trash",
     f"{HOME_STR}/.slock/agents",
     f"{HOME_STR}/.codex",
     f"{HOME_STR}/Desktop",
@@ -200,12 +187,10 @@ DRILL_LEVEL2_CONTAINERS = {
 ALLOW_SAFE_PATTERNS = (
     f"{HOME_STR}/Library/Caches/",
     f"{HOME_STR}/.cache/",
-    f"{HOME_STR}/.Trash",
     f"{HOME_STR}/Library/Logs/",
     f"{HOME_STR}/Library/Developer/Xcode/DerivedData",
     f"{HOME_STR}/Library/Developer/Xcode/iOS DeviceSupport",
     f"{HOME_STR}/Library/Developer/Xcode/watchOS DeviceSupport",
-    f"{HOME_STR}/Library/Developer/Xcode/Archives",
     f"{HOME_STR}/Library/Developer/CoreSimulator/Caches",
     f"{HOME_STR}/Library/Application Support/After Effects Uninstall Recovery",
     f"{HOME_STR}/.npm",
@@ -256,7 +241,7 @@ def path_is_same_or_inside(path: str, parent: str) -> bool:
     p = path.rstrip("/") or "/"
     par = parent.rstrip("/") or "/"
     if par == "/":
-        return True
+        return p.startswith("/")
     return p == par or p.startswith(par + "/")
 
 
@@ -364,10 +349,37 @@ def collect_safety_context() -> dict[str, Any]:
 
     return {
         "launchd_paths": launchd_paths,
+        "launchd_index": sorted(launchd_paths),
+        "symlink_index": sorted(symlink_targets),
         "symlink_targets": symlink_targets,
         "running_cmds": running_cmds,
         "running_apps": running_apps,
     }
+
+
+def _references(path, mapping, keys, min_length, ignore_apps=False):
+    """Look up exact, ancestor and descendant references without scanning all keys."""
+    refs = set(mapping.get(path, ()))
+    parent = os.path.dirname(path)
+    while parent != os.path.dirname(parent) and len(parent) > min_length:
+        if not ignore_apps or not parent.startswith("/Applications/"):
+            refs.update(mapping.get(parent, ()))
+        parent = os.path.dirname(parent)
+    prefix = path.rstrip("/") + "/"
+    i = bisect_left(keys, prefix)
+    while i < len(keys) and keys[i].startswith(prefix):
+        refs.update(mapping[keys[i]])
+        i += 1
+    return refs
+
+
+def _known_cache(path: str) -> bool:
+    for root in ALLOW_SAFE_PATTERNS:
+        if root.endswith("/") and path.startswith(root):
+            return True
+        if not root.endswith("/") and path_is_same_or_inside(path, root):
+            return True
+    return False
 
 
 def evaluate_safety(path: str, safety_ctx: dict[str, Any]) -> dict[str, Any]:
@@ -375,22 +387,15 @@ def evaluate_safety(path: str, safety_ctx: dict[str, Any]) -> dict[str, Any]:
     real = os.path.realpath(norm) if os.path.exists(norm) else norm
 
     launchd_labels: set[str] = set()
-    for lp, labels in safety_ctx["launchd_paths"].items():
-        if path_is_same_or_inside(lp, norm) or path_is_same_or_inside(lp, real):
-            launchd_labels.update(labels)
-        elif (
-            len(lp) > len(HOME_STR) + 3
-            and not lp.startswith("/Applications/")
-            and (path_is_same_or_inside(norm, lp) or path_is_same_or_inside(real, lp))
-        ):
-            launchd_labels.update(labels)
-
     symlink_sources: set[str] = set()
-    for target, sources in safety_ctx["symlink_targets"].items():
-        if path_is_same_or_inside(target, norm) or path_is_same_or_inside(target, real):
-            symlink_sources.update(sources)
-        elif path_is_same_or_inside(norm, target) and len(target) > len(HOME_STR) + 4:
-            symlink_sources.update(sources)
+    for candidate in {norm, real}:
+        for key, index, target, extra in (("launchd_paths", "launchd_index", launchd_labels, 3),
+                                          ("symlink_targets", "symlink_index", symlink_sources, 4)):
+            mapping = safety_ctx[key]
+            keys = safety_ctx.get(index)
+            if keys is None:
+                keys = sorted(mapping)
+            target.update(_references(candidate, mapping, keys, len(HOME_STR) + extra, extra == 3))
 
     active_apps: list[str] = []
     if norm in safety_ctx["running_apps"]:
@@ -407,28 +412,22 @@ def evaluate_safety(path: str, safety_ctx: dict[str, Any]) -> dict[str, Any]:
     hard_protected = False
     hard_reasons: list[str] = []
 
-    if norm in HARD_PROTECTED_EXACT or any(norm.startswith(pre) for pre in HARD_PROTECTED_PREFIXES):
+    if any(c in HARD_PROTECTED_EXACT or c.startswith(HARD_PROTECTED_PREFIXES) for c in (norm, real)):
         hard_protected = True
         hard_reasons.append("系统核心/凭据/关键应用配置目录")
 
-    is_pure_cache_path = any(
-        seg in norm
-        for seg in (
-            "/Library/Caches/",
-            "/.cache/",
-            "/DerivedData",
-            "/Homebrew/downloads",
-            "/Caches/Homebrew",
-            "/.Trash",
-        )
-    )
-    if launchd_labels and not is_pure_cache_path:
+    # Protect project roots without enumerating private project names.
+    if any(c == PROJECTS_DIR or os.path.dirname(c) == PROJECTS_DIR for c in (norm, real)):
+        hard_protected = True
+        hard_reasons.append("工作区或一级项目，请单独检查子项")
+
+    if launchd_labels:
         hard_protected = True
         sample = sorted(launchd_labels)[:3]
         more = f" 等{len(launchd_labels)}项" if len(launchd_labels) > 3 else ""
         hard_reasons.append(f"被本机 LaunchAgent 引用 ({', '.join(sample)}{more})")
 
-    if symlink_sources and not is_pure_cache_path:
+    if symlink_sources:
         hard_protected = True
         sample = sorted(symlink_sources)[:2]
         hard_reasons.append(f"被系统/工作区软链指向 ({', '.join(sample)})")
@@ -448,195 +447,23 @@ def evaluate_safety(path: str, safety_ctx: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Fast GIL-free Multi-Process APFS Physical Scanner
 # ---------------------------------------------------------------------------
-class InodeTracker:
-    def __init__(self) -> None:
-        self._seen: set[tuple[int, int]] = set()
-        self._lock = threading.Lock()
-
-    def count_once(self, dev: int, ino: int, nlink: int) -> bool:
-        if nlink <= 1:
-            return True
-        key = (dev, ino)
-        with self._lock:
-            if key in self._seen:
-                return False
-            self._seen.add(key)
-            return True
-
-
-def measure_path_detailed(
-    path: str,
-    allowed_devs: set[int],
-    tracker: InodeTracker,
-    unreadable: list[str],
-    unreadable_lock: threading.Lock,
-    deadline: float,
-) -> dict[str, Any]:
-    now = time.time()
-    total_bytes = 0
-    file_count = 0
-    dir_count = 0
-    newest_mtime = 0.0
-    oldest_mtime = float("inf")
-    ext_bytes: dict[str, int] = defaultdict(int)
-    top_files_heap: list[tuple[int, str, float]] = []
-    top_k = 3
-
-    try:
-        st0 = os.lstat(path)
-    except OSError:
-        with unreadable_lock:
-            unreadable.append(tilde_path(path))
-        return {"path": path, "physical_bytes": 0, "file_count": 0, "dir_count": 0}
-
-    if stat.S_ISLNK(st0.st_mode):
-        return {"path": path, "physical_bytes": st0.st_blocks * 512, "file_count": 1, "dir_count": 0, "is_symlink": True}
-
-    if not stat.S_ISDIR(st0.st_mode):
-        pbytes = st0.st_blocks * 512 if tracker.count_once(st0.st_dev, st0.st_ino, st0.st_nlink) else 0
-        ext = os.path.splitext(path)[1].lower() or "(无后缀)"
-        return {
-            "path": path,
-            "is_dir": False,
-            "physical_bytes": pbytes,
-            "file_count": 1,
-            "dir_count": 0,
-            "newest_mtime": int(st0.st_mtime),
-            "oldest_mtime": int(st0.st_mtime),
-            "newest_age_days": max(0, int((now - st0.st_mtime) / 86400)),
-            "oldest_age_days": max(0, int((now - st0.st_mtime) / 86400)),
-            "top_extensions": [f"{ext} ({fmt_bytes(pbytes)})"],
-            "largest_files": [
-                {
-                    "name": os.path.basename(path),
-                    "bytes": pbytes,
-                    "human": fmt_bytes(pbytes),
-                    "age_days": max(0, int((now - st0.st_mtime) / 86400)),
-                }
-            ],
-        }
-
-    base_len = len(path.rstrip("/")) + 1
-    stack = [path]
-    truncated = False
-    iters = 0
-
-    while stack:
-        if time.monotonic() > deadline:
-            truncated = True
-            break
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    iters += 1
-                    if (iters & 4095) == 0 and time.monotonic() > deadline:
-                        truncated = True
-                        break
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if allowed_devs and st.st_dev not in allowed_devs:
-                        continue
-                    mode = st.st_mode
-                    if stat.S_ISDIR(mode):
-                        if entry.name.endswith(".code_sign_clone") or entry.name.startswith("code_sign_clone."):
-                            continue
-                        dir_count += 1
-                        stack.append(entry.path)
-                    elif stat.S_ISREG(mode):
-                        file_count += 1
-                        pbytes = st.st_blocks * 512 if tracker.count_once(st.st_dev, st.st_ino, st.st_nlink) else 0
-                        total_bytes += pbytes
-                        mt = st.st_mtime
-                        if mt > newest_mtime:
-                            newest_mtime = mt
-                        if mt < oldest_mtime:
-                            oldest_mtime = mt
-                        if pbytes >= 1024:
-                            ext = os.path.splitext(entry.name)[1].lower()
-                            if not ext or len(ext) > 12:
-                                ext = "(无后缀)"
-                            ext_bytes[ext] += pbytes
-                        if pbytes >= 5_000_000:
-                            rel = entry.path[base_len:] if len(entry.path) > base_len else entry.name
-                            if len(top_files_heap) < top_k:
-                                heapq.heappush(top_files_heap, (pbytes, rel, mt))
-                            elif pbytes > top_files_heap[0][0]:
-                                heapq.heapreplace(top_files_heap, (pbytes, rel, mt))
-        except PermissionError:
-            with unreadable_lock:
-                if len(unreadable) < 40:
-                    unreadable.append(tilde_path(cur))
-        except OSError:
-            continue
-
-    top_exts = sorted(ext_bytes.items(), key=lambda kv: kv[1], reverse=True)[:4]
-    largest_files = sorted(top_files_heap, key=lambda x: x[0], reverse=True)
-    if newest_mtime == 0.0:
-        newest_mtime = st0.st_mtime
-    if oldest_mtime == float("inf"):
-        oldest_mtime = st0.st_mtime
-
-    return {
-        "path": path,
-        "is_dir": True,
-        "physical_bytes": total_bytes,
-        "file_count": file_count,
-        "dir_count": dir_count,
-        "truncated": truncated,
-        "newest_mtime": int(newest_mtime),
-        "oldest_mtime": int(oldest_mtime),
-        "newest_age_days": max(0, int((now - newest_mtime) / 86400)),
-        "oldest_age_days": max(0, int((now - oldest_mtime) / 86400)),
-        "top_extensions": [f"{ext} ({fmt_bytes(b)})" for ext, b in top_exts],
-        "largest_files": [
-            {
-                "name": rel,
-                "bytes": b,
-                "human": fmt_bytes(b),
-                "age_days": max(0, int((now - mt) / 86400)),
-            }
-            for b, rel, mt in largest_files
-        ],
-    }
-
-
-def _worker_measure_chunk(args: tuple[list[str], tuple[int, ...], float]) -> tuple[list[dict[str, Any]], list[str]]:
-    paths, allowed_tuple, deadline = args
-    allowed = set(allowed_tuple)
-    tracker = InodeTracker()
-    unr: list[str] = []
-    lock = threading.Lock()
-    out: list[dict[str, Any]] = []
-    for p in paths:
-        res = measure_path_detailed(p, allowed, tracker, unr, lock, deadline)
-        if res.get("physical_bytes", 0) > 0:
-            out.append(res)
-    return out, unr[:12]
-
-
-def collect_root_candidates(volume_path: str, drill_path: str | None) -> tuple[list[str], set[int]]:
+def collect_root_candidates(volume_path: str, drill_path: str | None,
+                            issues: list[str] | None = None) -> tuple[list[str], set[int]]:
     candidates: list[str] = []
-    seen_real: set[str] = set()
+    issues = issues if issues is not None else []
+    seen_roots: set[str] = set()
 
     def add_candidate(p: str) -> None:
-        if not os.path.exists(p):
-            return
-        try:
-            st = os.lstat(p)
-            if stat.S_ISLNK(st.st_mode):
-                return
-        except OSError:
-            return
-        rp = os.path.realpath(p)
-        if rp in seen_real:
-            return
-        seen_real.add(rp)
-        candidates.append(p)
+        if not os.path.islink(p):
+            candidates.append(p)
 
     def expand_dir(d: str, drill_set: set[str] | None = None) -> None:
+        # One canonicalisation per container. lstat, mount checks and identity
+        # for each entry are obtained together by the measurement worker.
+        root = os.path.realpath(d)
+        if root in seen_roots:
+            return
+        seen_roots.add(root)
         try:
             with os.scandir(d) as it:
                 for entry in it:
@@ -645,18 +472,22 @@ def collect_root_candidates(volume_path: str, drill_path: str | None) -> tuple[l
                     try:
                         if entry.is_symlink():
                             continue
+                        ep = entry.path
+                        if is_clone(entry.name) and entry.is_dir(follow_symlinks=False):
+                            continue
+                        if drill_set and ep in drill_set and entry.is_dir(follow_symlinks=False):
+                            expand_dir(ep, drill_set)
+                        else:
+                            candidates.append(ep)
                     except OSError:
-                        continue
-                    ep = entry.path
-                    if drill_set and ep in drill_set and entry.is_dir(follow_symlinks=False):
-                        expand_dir(ep, drill_set)
-                    else:
-                        add_candidate(ep)
+                        issues.append(tilde_path(entry.path))
         except OSError:
-            return
+            issues.append(tilde_path(d))
 
     if drill_path:
         target = os.path.abspath(os.path.expanduser(drill_path))
+        if not os.path.isdir(target) or os.path.islink(target):
+            raise ValueError("深入扫描需要一个存在的非软链目录")
         st_dev = os.stat(target).st_dev
         expand_dir(target, None)
         return candidates, {st_dev}
@@ -666,10 +497,10 @@ def collect_root_candidates(volume_path: str, drill_path: str | None) -> tuple[l
         allowed_devs = {os.stat("/").st_dev}
         if os.path.exists("/System/Volumes/Data"):
             allowed_devs.add(os.stat("/System/Volumes/Data").st_dev)
-        allowed_devs.add(os.stat(HOME_STR).st_dev)
-
-        combined_drill = DRILL_LEVEL1_CONTAINERS | DRILL_LEVEL2_CONTAINERS
-        expand_dir(HOME_STR, combined_drill)
+        if os.stat(HOME_STR).st_dev in allowed_devs:
+            expand_dir(HOME_STR, DRILL_LEVEL1_CONTAINERS | DRILL_LEVEL2_CONTAINERS)
+        else:
+            issues.append(tilde_path(HOME_STR))
 
         for sys_root in (
             "/Applications",
@@ -722,10 +553,10 @@ def heuristic_hint(item: dict[str, Any], ext_vols: list[dict[str, Any]] | None =
         }
 
     rules: list[tuple[str, str, str, str, str, str, str, str]] = [
-        (f"{HOME_STR}/.Trash", "废纸篓残留文件", "安装包与临时文件", "已删除但尚未彻底清空的废纸篓文件。", "确认无需还原后清空废纸篓即可立刻腾出真实空间。", "trash", "", ""),
+        (f"{HOME_STR}/.Trash", "废纸篓残留文件", "安装包与临时文件", "已删除但尚未彻底清空的废纸篓文件。", "清空前请核对内容。快照可能延迟空间释放。", "trash", "", ""),
         ("Library/Caches/Homebrew", "Homebrew 安装包缓存", "开发依赖", "Homebrew 下载的历史包与压缩档缓存。", "可安全用官方命令清理，不影响已装工具。", "command", "brew_cleanup", "brew cleanup --prune=all -s"),
         ("Library/Developer/Xcode/iOS DeviceSupport", "Xcode 真机调试符号库", "开发依赖", "连接 iPhone 真机调试时下载的系统符号缓存。", "可放心清理，下次连真机时自动重新拉取。", "trash", "", ""),
-        ("Library/Developer/Xcode/DerivedData", "Xcode 编译中间产物", "开发依赖", "Xcode 编译生成的索引与中间产物。", "100% 可放心清理，重新编译会自动生成。", "trash", "", ""),
+        ("Library/Developer/Xcode/DerivedData", "Xcode 编译中间产物", "开发依赖", "Xcode 编译生成的索引与中间产物。", "关闭构建任务后可清理，下次编译会重新生成。", "trash", "", ""),
         ("Library/Developer/CoreSimulator", "Xcode iOS 模拟器数据", "开发依赖", "iOS 模拟器镜像与运行资产。", "建议使用官方命令清理不可用旧版模拟器。", "command", "xcode_sim_unavailable", "xcrun simctl delete unavailable"),
         ("/.cache/uv", "Python uv 软件包缓存", "开发依赖", "uv 安装依赖时保留的 wheel 缓存。", "可安全执行官方清理命令。", "command", "uv_cache_clean", "uv cache clean"),
         ("/.cache/pip", "Python pip 下载缓存", "开发依赖", "pip 下载包缓存。", "可安全清理，不影响已有环境。", "command", "pip_cache_purge", "python3 -m pip cache purge"),
@@ -740,7 +571,7 @@ def heuristic_hint(item: dict[str, Any], ext_vols: list[dict[str, Any]] | None =
 
     for pat, name, cat, what, why, act, cid, cmd in rules:
         if pat.lower() in low:
-            tier = "safe" if act in ("trash", "command") and any(p == ap or p.startswith(ap) for ap in ALLOW_SAFE_PATTERNS) else "review"
+            tier = "safe" if act in ("trash", "command") and _known_cache(p) else "review"
             return {
                 "display_name": name,
                 "tier": tier,
@@ -829,12 +660,17 @@ def call_gemini_gateway(
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            payload_bytes = resp.read(4 * 1024 * 1024 + 1)
+            if len(payload_bytes) > 4 * 1024 * 1024:
+                return None, "response too large", {}
+            raw = payload_bytes.decode("utf-8", errors="replace")
         data = json.loads(raw)
         choices = data.get("choices") or []
         if not choices:
             return None, "empty choices", {}
         content = choices[0].get("message", {}).get("content", "")
+        if not isinstance(content, str) or not content.strip():
+            return None, "invalid message", {}
         meta = {
             "model_used": data.get("model", model),
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
@@ -842,7 +678,7 @@ def call_gemini_gateway(
         }
         return content, None, meta
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")[:300]
+        body = e.read(1200).decode("utf-8", errors="replace")[:300]
         return None, f"HTTP {e.code}: {body}", {}
     except Exception as e:
         return None, str(e), {}
@@ -898,6 +734,30 @@ def _select_default_blackboxes(items: list[dict[str, Any]]) -> list[dict[str, An
     return calls
 
 
+def _plan_probes(raw_calls, items):
+    """Resolve AI references to the exact items from this scan, once per tool."""
+    paths = {alias: it["path"] for it in items for alias in (it["path"], it["display_path"], it["id"])}
+    allowed = {"inspect_subtree", "check_active_locks", "probe_artifact"}
+    calls, seen = [], set()
+    for call in raw_calls:
+        if not isinstance(call, dict) or not isinstance(call.get("args"), dict):
+            continue
+        args = call["args"]
+        name = str(call.get("tool"))
+        path = paths.get(str(args.get("path", "")))
+        if not path or name not in allowed or (name, path) in seen:
+            continue
+        seen.add((name, path))
+        try:
+            k = min(8, max(3, int(args.get("top_k", 6))))
+        except (ValueError, TypeError, OverflowError):
+            k = 6
+        calls.append({"tool": name, "args": {"path": path, "top_k": k}})
+        if len(calls) == 5:
+            break
+    return calls
+
+
 def _execute_readonly_tool(
     tool_name: str,
     args: dict[str, Any],
@@ -907,7 +767,9 @@ def _execute_readonly_tool(
     path = str(args.get("path") or "")
     if tool_name == "inspect_subtree":
         top_k = min(8, max(3, int(args.get("top_k") or 6)))
-        res = tool_inspect_subtree(path, top_k=top_k, min_mb=20.0)
+        snapshot = safety_ctx.get("subtrees", {}).get(path)
+        res = (subtree_result(snapshot, top_k) if snapshot is not None
+               else tool_inspect_subtree(path, top_k=top_k, min_mb=20.0))
         if res.get("ok"):
             top_desc = "、".join(f"{c['name']}({c['size_human']})" for c in res.get("children", [])[:4])
             summary = f"拆解出 {len(res.get('children', []))} 个关键子项：{top_desc or '无大子项'}"
@@ -1037,7 +899,7 @@ def run_agentic_diagnosis(
                 thought1 = str(p_obj.get("thought") or "").strip()
                 raw_calls = p_obj.get("tool_calls") or []
                 if isinstance(raw_calls, list):
-                    planned_calls = [c for c in raw_calls if isinstance(c, dict) and c.get("tool")][:5]
+                    planned_calls = _plan_probes(raw_calls, items)
         elif err1:
             ai_meta["errors"].append(f"turn1({plan_model}): {err1}")
 
@@ -1115,7 +977,7 @@ def run_agentic_diagnosis(
     emit_progress(stream_progress, "ai", 82, f"Agent Turn 2/2：正在由 {model} 综合探针证据生成外科级优化方案…")
 
     final_sys = (
-        "你是 MacPulse v3.0 首席 macOS 磁盘优化 Agent。刚才你已经拿到了 100% 闭合的 APFS 容器账本、"
+        "你是 MacPulse v3.0 首席 macOS 磁盘优化 Agent。你已拿到磁盘占用估算（含未归因空间）、"
         "本机根因诊断（AE/录屏/快照/外接盘）以及针对黑盒目录的实时只读探针拆解结果。\n"
         "请用极其通俗、精准、直接的大白话中文输出严格 JSON 诊断：\n"
         "1. 绝不编造路径或体积；所有父项按 `item_01`.. 索引；凡在 `probe_results` 中被 `inspect_subtree` 拆解过的父项，"
@@ -1147,7 +1009,7 @@ def run_agentic_diagnosis(
         "请输出严格符合以下结构的 JSON：\n"
         "{\n"
         '  "headline": "25字内直击核心瓶颈的一句话结论",\n'
-        '  "summary": "2-3句大白话总评：包含433G构成、立刻能清多少、哪些该搬外接盘、怎么治本",\n'
+        '  "summary": "2-3句大白话总评：按实测列出容量构成、可处理候选和注意事项，不保证释放量",\n'
         '  "top_recommendations": ["优先行动1", "优先行动2", "优先行动3"],\n'
         '  "items": [\n'
         "    {\n"
@@ -1208,10 +1070,23 @@ def run_agentic_diagnosis(
     if parsed is None:
         ai_meta["mode"] = "offline_rules"
         ai_meta["model_used"] = "local-rules-fallback"
-        return build_fallback_diagnosis(volume, items, drill_path, verified_subpaths, prescriptions), ai_meta, agent_trace
+        return build_fallback_diagnosis(volume, items, drill_path, verified_subpaths, prescriptions, safety_ctx), ai_meta, agent_trace
 
     merged = merge_and_clamp_v3(volume, items, parsed, verified_subpaths, safety_ctx, prescriptions)
     return merged, ai_meta, agent_trace
+
+
+def _actions(row, safety, tier, target, *, child=False, has_children=False):
+    p = row["path"]
+    if (tier == "protected" or safety["hard_protected"] or safety["active_procs"]
+            or row.get("partial") or has_children or p in NO_WHOLE_TRASH_ROOTS
+            or p.startswith(("/System/", "/Library/", "/private/", "/tmp/", "/Applications/"))
+            or path_is_same_or_inside(p, f"{HOME_STR}/.Trash")):
+        return False, False
+    can_offload = (bool(target) and tier == "review" and not row.get("shared_links")
+                   and row["physical_bytes"] >= (300_000_000 if child else 500_000_000)
+                   and not p.lower().endswith((".db", ".sqlite", ".sqlite3")))
+    return True, can_offload
 
 
 def _clamp_sub_items(
@@ -1230,7 +1105,7 @@ def _clamp_sub_items(
             valid_children[abs_p] = ch
             valid_children[ch["display_path"]] = ch
 
-    if not valid_children:
+    if not valid_children or parent_item.get("partial"):
         return []
 
     out: list[dict[str, Any]] = []
@@ -1256,33 +1131,24 @@ def _clamp_sub_items(
             raw_act = "trash" if raw_tier == "safe" else ("move_external" if ch["physical_bytes"] >= 1_000_000_000 and raw_tier == "review" else "keep")
 
         # Surgical Safety Clamp for child nodes
-        if sub_safety["hard_protected"] or sub_hint == "user_state_or_profile":
+        if sub_safety["hard_protected"] or sub_hint == "user_state_or_profile" or ch.get("partial"):
             raw_tier = "protected"
             raw_act = "keep"
         elif raw_tier == "safe":
             # Only verified sub-cache folder names or safe prefixes may stay green
-            if low_name not in SAFE_SURGICAL_SUBNAMES and not any(abs_p.startswith(ap) for ap in ALLOW_SAFE_PATTERNS):
+            if low_name not in SAFE_SURGICAL_SUBNAMES and not _known_cache(abs_p):
                 raw_tier = "review"
 
-        can_trash = (
-            not sub_safety["hard_protected"]
-            and raw_tier in ("safe", "review")
-            and not abs_p.startswith("/System")
-            and not abs_p.startswith("/Library/")
-            and not abs_p.startswith("/private/")
-            and not sub_safety["active_procs"]
-        )
-        can_offload = (
-            not sub_safety["hard_protected"]
-            and raw_tier == "review"
-            and ch["physical_bytes"] >= 300_000_000
-            and bool(best_ext_vol)
-            and not abs_p.startswith("/Applications/")
-            and not abs_p.startswith("/private/")
-        )
+        if (ch.get("shared_links") or sub_safety["active_procs"]) and raw_tier == "safe":
+            raw_tier = "review"
+        can_trash, can_offload = _actions(ch, sub_safety, raw_tier, best_ext_vol, child=True)
+        if (raw_act == "trash" and not can_trash) or (raw_act == "move_external" and not can_offload):
+            raw_act = "keep"
 
         return {
             "path": abs_p,
+            "identity": ch.get("identity"),
+            "partial": ch.get("partial", False),
             "display_path": ch["display_path"],
             "name": ch["name"],
             "display_name": str((ai_s or {}).get("display_name") or ch["name"]).strip()[:28],
@@ -1362,8 +1228,8 @@ def merge_and_clamp_v3(
             action = fallback["recommended_action"]
 
         safe_cmd_id = str(ai_it.get("safe_cmd_id") or fallback.get("safe_cmd_id") or "").strip()
-        if safe_cmd_id not in SAFE_COMMANDS:
-            safe_cmd_id = fallback.get("safe_cmd_id") if fallback.get("safe_cmd_id") in SAFE_COMMANDS else ""
+        if safe_cmd_id != fallback.get("safe_cmd_id") or safe_cmd_id not in SAFE_COMMANDS:
+            safe_cmd_id = ""
         cmd_display = SAFE_COMMANDS[safe_cmd_id]["display"] if safe_cmd_id else ""
 
         rec_vol = str(ai_it.get("recommended_volume") or fallback.get("recommended_volume") or "").strip()
@@ -1390,7 +1256,7 @@ def merge_and_clamp_v3(
             if safety["hard_reason"] and safety["hard_reason"] not in why_safe:
                 why_safe = f"【护栏已锁定】{safety['hard_reason']}。" + why_safe
         elif tier == "safe":
-            is_known_safe = any(p_str == pat or p_str.startswith(pat) for pat in ALLOW_SAFE_PATTERNS)
+            is_known_safe = _known_cache(p_str)
             if not is_known_safe:
                 tier = "review"
                 clamped = True
@@ -1411,35 +1277,22 @@ def merge_and_clamp_v3(
             best_ext,
         )
 
-        # Carbon guardrail: NEVER offer whole-folder Trash on opaque multi-project roots like ~/.slock/agents
-        # when surgical sub_items exist!
-        forbid_whole_trash = p_str in NO_WHOLE_TRASH_ROOTS or (len(sub_items) > 0 and tier != "safe")
-
-        can_trash = (
-            not safety["hard_protected"]
-            and not forbid_whole_trash
-            and tier in ("safe", "review")
-            and not p_str.startswith("/System")
-            and not p_str.startswith("/Library/")
-            and not p_str.startswith("/private/")
-            and not p_str.startswith("/tmp")
-            and not safety["active_procs"]
-        )
-
-        can_offload = (
-            not safety["hard_protected"]
-            and not forbid_whole_trash
-            and tier == "review"
-            and bool(best_ext)
-            and it["physical_bytes"] >= 500_000_000
-            and not p_str.startswith("/Applications/")
-            and not p_str.startswith("/Library/")
-            and not p_str.startswith("/private/")
-            and not p_str.lower().endswith((".sqlite", ".sqlite3", ".db"))
-            and not safety["active_procs"]
-        )
-        if can_offload and not rec_vol:
-            rec_vol = best_ext
+        if it.get("partial"):
+            tier, action, clamped = "protected", "keep", True
+            why_safe = "未完整读取该项目，仅显示已测部分。请重新扫描后再处理。"
+        elif tier == "safe" and (safety["active_procs"] or it.get("shared_links") or
+                                 p_str in NO_WHOLE_TRASH_ROOTS):
+            tier, action, clamped = "review", "keep", True
+            why_safe = "该项正在使用、包含共享硬链接或需要逐项确认，不计入可清缓存。"
+        can_trash, can_offload = _actions(it, safety, tier, best_ext, has_children=bool(sub_items))
+        if action != "command" or tier == "protected" or safety["active_procs"] or it.get("shared_links") or sub_items:
+            safe_cmd_id = cmd_display = ""
+        if ((action == "command" and not safe_cmd_id) or (action == "trash" and not can_trash)
+                or (action == "move_external" and not can_offload)):
+            action, clamped = "keep", True
+        if action == "command":
+            can_trash = can_offload = False
+        rec_vol = (rec_vol or best_ext) if can_offload else ""
 
         merged.append(
             {
@@ -1460,7 +1313,8 @@ def merge_and_clamp_v3(
             }
         )
 
-    recs = [strip_ids(str(x)) for x in (ai_json.get("top_recommendations") or []) if str(x).strip()][:4]
+    proposed = ai_json.get("top_recommendations")
+    recs = [strip_ids(x) for x in proposed if isinstance(x, str) and x.strip()][:4] if isinstance(proposed, list) else []
     return finalize_summary(
         volume,
         merged,
@@ -1477,40 +1331,13 @@ def build_fallback_diagnosis(
     drill_path: str | None,
     verified_subpaths: dict[str, dict[str, Any]],
     prescriptions: list[dict[str, Any]],
+    safety_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    ext_vols = volume.get("other_volumes") or []
-    best_ext = ext_vols[0]["path"] if ext_vols else ""
-    merged_items = []
-    for it in items:
-        h = heuristic_hint(it, ext_vols)
-        p_str = it["path"]
-        safety = it["safety"]
-        forbid_whole = p_str in NO_WHOLE_TRASH_ROOTS
-        can_trash = (
-            not safety["hard_protected"]
-            and not forbid_whole
-            and h["tier"] in ("safe", "review")
-            and not p_str.startswith(("/System", "/Library/", "/private/", "/tmp"))
-            and not safety["active_procs"]
-        )
-        can_offload = (
-            not safety["hard_protected"]
-            and not forbid_whole
-            and h["tier"] == "review"
-            and bool(best_ext)
-            and it["physical_bytes"] >= 500_000_000
-            and not p_str.startswith(("/Applications/", "/Library/", "/private/"))
-            and not safety["active_procs"]
-        )
-        merged_items.append({**it, **h, "can_trash": can_trash, "can_offload": can_offload, "safety_clamped": False, "sub_items": []})
-    return finalize_summary(
-        volume,
-        merged_items,
-        headline=f"{tilde_path(drill_path) if drill_path else volume['name']} 快速本地账本已就绪",
-        summary="已完成 100% APFS 容器对账与本机启动项/软链硬护栏核验，正在等待或以离线规则呈现结果。",
-        top_recs=[],
-        prescriptions=prescriptions,
-    )
+    local = {
+        "headline": f"{tilde_path(drill_path) if drill_path else volume['name']} 本地占用概览",
+        "summary": "文件占用按已分配的磁盘块估算。快照、硬链接和 APFS 共享块会影响实际释放量。",
+    }
+    return merge_and_clamp_v3(volume, items, local, verified_subpaths if safety_ctx else {}, safety_ctx or {}, prescriptions)
 
 
 def finalize_summary(
@@ -1537,12 +1364,12 @@ def finalize_summary(
                     sub_safe_extra += sub.get("physical_bytes", 0)
 
     if not headline:
-        headline = f"可放心清理 {fmt_bytes(totals['safe'])}，另有 {fmt_bytes(totals['review'])} 可外移或确认"
+        headline = f"缓存候选 {fmt_bytes(totals['safe'])}，另有 {fmt_bytes(totals['review'])} 可外移或确认"
     if not top_recs:
         for it in items:
-            if it["tier"] == "safe" and len(top_recs) < 2:
-                top_recs.append(f"清理「{it['display_name']}」释放 {it['size_human']}")
-            elif it["tier"] == "review" and len(top_recs) < 3:
+            if it["tier"] == "safe" and it["can_trash"] and len(top_recs) < 2:
+                top_recs.append(f"核对缓存「{it['display_name']}」，占用 {it['size_human']}")
+            elif it["can_offload"] and len(top_recs) < 3:
                 top_recs.append(f"将「{it['display_name']}」（{it['size_human']}）搬移至外接盘")
 
     return {
@@ -1581,67 +1408,43 @@ def run_scan(
     stream_progress: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    emit_progress(stream_progress, "init", 5, "正在读取 APFS 容器各卷占用、快照与外接盘拓扑…")
-    volume = get_volume_overview(volume_path)
-
-    emit_progress(stream_progress, "safety", 12, "正在扫描本机 LaunchAgent、软链与运行进程护栏…")
-    safety_ctx = collect_safety_context()
-
-    emit_progress(stream_progress, "discover", 18, "正在定位磁盘目录树…")
-    candidates, allowed_devs = collect_root_candidates(volume_path, drill_path)
-
-    unreadable: list[str] = []
-    global_deadline = time.monotonic() + 18.0
-    measured: list[dict[str, Any]] = []
-
-    total_cands = max(1, len(candidates))
-    done_cands = 0
-    n_workers = min(10, max(2, os.cpu_count() or 8))
-    chunk_size = 16 if total_cands > 80 else max(1, total_cands // n_workers)
-    chunks = [candidates[i : i + chunk_size] for i in range(0, len(candidates), chunk_size)]
-    allowed_tuple = tuple(allowed_devs)
-
-    try:
-        ctx = multiprocessing.get_context("fork")
-        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
-            futs = [pool.submit(_worker_measure_chunk, (ch, allowed_tuple, global_deadline)) for ch in chunks]
-            for fut in concurrent.futures.as_completed(futs):
-                try:
-                    res_list, unr_part = fut.result()
-                    measured.extend(res_list)
-                    if len(unreadable) < 40:
-                        unreadable.extend(unr_part)
-                except Exception:
-                    pass
-                done_cands = min(total_cands, done_cands + chunk_size)
-                pct = 20 + int(40 * done_cands / total_cands)
-                emit_progress(stream_progress, "scan", pct, f"正在统计 APFS 物理块 ({done_cands}/{total_cands})…")
-    except Exception:
-        tracker = InodeTracker()
-        lock = threading.Lock()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            for fut in concurrent.futures.as_completed(
-                [pool.submit(measure_path_detailed, c, allowed_devs, tracker, unreadable, lock, global_deadline) for c in candidates]
-            ):
-                try:
-                    res = fut.result()
-                    if res.get("physical_bytes", 0) > 0:
-                        measured.append(res)
-                except Exception:
-                    pass
-
-    scan_ms = int((time.monotonic() - t0) * 1000)
-    measured.sort(key=lambda x: x["physical_bytes"], reverse=True)
-    all_measured_bytes = sum(m["physical_bytes"] for m in measured)
-
-    min_bytes = int(min_mb * 1_000_000)
+    if not 1 <= limit <= 500 or not math.isfinite(min_mb) or min_mb < 0 or min_mb > 1e12:
+        raise ValueError("limit 须为 1–500，min-mb 须为有限非负数（上限 10¹²）")
+    volume_path = os.path.abspath(os.path.expanduser(volume_path))
+    if not os.path.isdir(volume_path):
+        raise ValueError("扫描卷路径必须是目录")
     if drill_path:
-        min_bytes = min(min_bytes, 10_000_000)
+        drill_path = os.path.abspath(os.path.expanduser(drill_path))
+        allowed = {os.stat(volume_path).st_dev}
+        if volume_path == "/" and os.path.isdir("/System/Volumes/Data"):
+            allowed.add(os.stat("/System/Volumes/Data").st_dev)
+        if (not path_is_same_or_inside(os.path.realpath(drill_path), os.path.realpath(volume_path))
+                or os.stat(drill_path).st_dev not in allowed):
+            raise ValueError("深入扫描路径不在所选卷内")
+    emit_progress(stream_progress, "init", 5, "正在读取磁盘容量、快照与挂载信息…")
+    volume = get_volume_overview(volume_path)
+    emit_progress(stream_progress, "discover", 12, "正在定位磁盘目录树…")
+    discovery_errors: list[str] = []
+    candidates, allowed_devs = collect_root_candidates(volume_path, drill_path, discovery_errors)
 
-    selected = [m for m in measured if m["physical_bytes"] >= min_bytes][:limit]
-    if not selected and measured:
-        selected = measured[: min(15, len(measured))]
-    long_tail_count = max(0, len(measured) - len(selected))
+    def progress(done, count):
+        emit_progress(stream_progress, "scan", 18 + int(40 * done / max(1, count)),
+                      f"正在统计文件占用 ({done}/{count})…")
+
+    threshold = min(min_mb, 10) if drill_path else min_mb
+    selected, coverage, unreadable = inventory(
+        candidates, allowed_devs, time.monotonic() + 18, limit, int(threshold * 1_000_000), progress)
+    coverage["discovery_errors"] = len(discovery_errors)
+    coverage["partial"] |= bool(discovery_errors)
+    unreadable = (discovery_errors + [tilde_path(p) for p in unreadable])[:12]
+    all_measured_bytes = coverage["measured_bytes"]
+    long_tail_count = coverage["nonempty"] - len(selected)
+    if volume_path == "/" and not drill_path:
+        volume["trash_bytes"] = coverage["trash_bytes"]
+        volume["trash_human"] = fmt_bytes(volume["trash_bytes"])
+    emit_progress(stream_progress, "safety", 60, "正在核对启动项、软链与运行进程…")
+    safety_ctx = collect_safety_context()
+    safety_ctx["subtrees"] = {r["path"]: r for r in selected if r.get("is_dir")}
 
     prepared: list[dict[str, Any]] = []
     for idx, m in enumerate(selected, 1):
@@ -1652,6 +1455,9 @@ def run_scan(
                 "path": m["path"],
                 "display_path": tilde_path(m["path"]),
                 "is_dir": m.get("is_dir", True),
+                "identity": m["identity"],
+                "partial": bool(m.get("errors") or m.get("truncated") or m.get("skipped_mounts")),
+                "shared_links": m.get("shared_links", 0),
                 "physical_bytes": m["physical_bytes"],
                 "size_human": fmt_bytes(m["physical_bytes"]),
                 "file_count": m.get("file_count", 0),
@@ -1667,9 +1473,10 @@ def run_scan(
     # Run deterministic Root-Cause Doctor (AE cache, screencapture, Trash, snapshots, Chrome clones)
     prescriptions = run_root_cause_doctor(volume, prepared) if not drill_path else []
 
-    # Build preliminary deterministic frame & closed ledger IMMEDIATELY so UI paints before LLM finishes!
+    scan_ms = int((time.monotonic() - t0) * 1000)
+    # Publish the local inventory before any optional network requests.
     prelim_diag = build_fallback_diagnosis(volume, prepared, drill_path, {}, prescriptions)
-    prelim_ledger = build_closed_ledger(volume, prelim_diag["items"], all_measured_bytes, long_tail_count, len(unreadable))
+    prelim_ledger = build_closed_ledger(volume, prelim_diag["items"], all_measured_bytes, long_tail_count, coverage["errors"] + len(discovery_errors))
     emit_event(
         stream_progress,
         {
@@ -1679,35 +1486,32 @@ def run_scan(
                 "volume": volume,
                 "ledger": prelim_ledger,
                 "scan_ms": scan_ms,
+                "coverage": coverage,
                 **prelim_diag,
             },
         },
     )
 
-    # Run Multi-Turn Investigation Agent Loop!
-    diagnosis, ai_meta, agent_trace = run_agentic_diagnosis(
-        volume=volume,
-        items=prepared,
-        ledger=prelim_ledger,
-        prescriptions=prescriptions,
-        safety_ctx=safety_ctx,
-        model=model,
-        drill_path=drill_path,
-        stream_progress=stream_progress,
-    )
-
-    # Recompute exact closed ledger after Gemini final classification
-    final_ledger = build_closed_ledger(volume, diagnosis["items"], all_measured_bytes, long_tail_count, len(unreadable))
+    if model == "rules-only" or not prepared:
+        diagnosis, final_ledger, agent_trace = prelim_diag, prelim_ledger, []
+        ai_meta = {"requested_model": model, "mode": "rules_only", "model_used": "local-rules",
+                   "turns": 0, "tools_called": 0, "errors": []}
+    else:
+        diagnosis, ai_meta, agent_trace = run_agentic_diagnosis(
+            volume, prepared, prelim_ledger, prescriptions, safety_ctx, model, drill_path, stream_progress)
+        final_ledger = build_closed_ledger(volume, diagnosis["items"], all_measured_bytes,
+                                           long_tail_count, coverage["errors"] + len(discovery_errors))
 
     result = {
         "schema_version": 3,
-        "generated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "generated_at": dt.datetime.now(BEIJING).isoformat(timespec="seconds"),
         "volume": volume,
         "ledger": final_ledger,
         "drill_path": os.path.abspath(os.path.expanduser(drill_path)) if drill_path else None,
         "scan_ms": scan_ms,
         "total_ms": int((time.monotonic() - t0) * 1000),
-        "candidates_scanned": len(candidates),
+        "candidates_scanned": coverage["completed"],
+        "coverage": coverage,
         "long_tail_count": long_tail_count,
         "unreadable_sample": unreadable[:12],
         "ai": ai_meta,
@@ -1719,27 +1523,36 @@ def run_scan(
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         slug = hashlib.sha1((drill_path or volume["path"]).encode("utf-8")).hexdigest()[:10]
         cache_file = CACHE_DIR / f"last_scan_{slug}.json"
-        cache_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(cache_file, 0o600)
+        encoded = json_bytes(result)
+        atomic_write(cache_file, encoded)
         latest_file = CACHE_DIR / "last_scan_latest.json"
-        latest_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(latest_file, 0o600)
-        result["cache_path"] = str(latest_file)
-    except Exception:
-        pass
+        atomic_write(latest_file, encoded)
+        result["cache_path"] = str(cache_file)
+    except (OSError, ValueError, TypeError) as exc:
+        result["cache_error"] = str(exc)
 
-    emit_progress(stream_progress, "done", 100, "Agent 扫盘与黑盒解剖完成")
+    emit_progress(stream_progress, "done", 100, "部分目录未完成，请查看覆盖情况" if coverage["partial"] else "扫描完成")
     return result
 
 
 # ---------------------------------------------------------------------------
 # Follow-up Q&A & Markdown Export
 # ---------------------------------------------------------------------------
+def read_snapshot(scan_file):
+    if scan_file == "-":
+        result = json.load(sys.stdin)
+    else:
+        path = Path(scan_file) if scan_file else CACHE_DIR / "last_scan_latest.json"
+        result = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(result, dict) or not isinstance(result.get("items"), list) or not isinstance(result.get("volume"), dict):
+        raise ValueError("扫描记录无效，请重新扫描")
+    return result
+
+
 def run_ask(question: str, scan_file: str | None, model: str) -> dict[str, Any]:
-    sf = Path(scan_file) if scan_file else (CACHE_DIR / "last_scan_latest.json")
-    if not sf.is_file():
-        return {"ok": False, "error": "尚未找到扫盘缓存，请先运行一次智能扫盘。"}
-    data = json.loads(sf.read_text(encoding="utf-8"))
+    if model == "rules-only":
+        return {"ok": False, "error": "本地模式不联网，使用在线问答前请先选择模型。"}
+    data = read_snapshot(scan_file)
 
     brief_items = [
         {
@@ -1758,7 +1571,7 @@ def run_ask(question: str, scan_file: str | None, model: str) -> dict[str, Any]:
     ]
 
     sys_prompt = (
-        "你是 MacPulse v3.0 AI 磁盘优化顾问。请结合 100% 闭合的 APFS 账本、Agent 黑盒拆解子项与根因处方，"
+        "你是 MacPulse v3.0 AI 磁盘优化顾问。请结合 磁盘账本和未归因空间、Agent 黑盒拆解子项与根因处方，"
         "用极简通俗的中文直接回答用户追问。严禁建议删除任何 protected 路径。"
     )
     usr_prompt = (
@@ -1789,18 +1602,27 @@ def render_markdown(data: dict[str, Any]) -> str:
     vol = data["volume"]
     st = data["stats"]
     ledger = data.get("ledger") or {}
+    coverage = data.get("coverage") or {}
+    status = "部分完成" if coverage.get("partial") else "已完成候选统计"
+    coverage_note = (f"{status}，完成 {coverage.get('completed', 0)}/{coverage.get('candidates', 0)} 个候选，"
+                     f"超时截断 {coverage.get('truncated', 0)} 个，未开始 {coverage.get('not_started', 0)} 个，"
+                     f"读取异常 {coverage.get('errors', 0) + coverage.get('discovery_errors', 0)} 次") if coverage else "旧报告未记录覆盖情况"
     lines = [
-        f"# MacPulse v3.0 Agentic 扫盘报告 — {vol['name']}",
+        f"# MacPulse 磁盘报告 — {vol['name']}",
         "",
-        f"- **扫描时间**：{data['generated_at']}",
-        f"- **容器对账**：总容量 `{vol['total_human']}`，已用 `{vol['used_human']}`（`{vol['used_pct']}%`），剩余 `{vol['avail_human']}`（对账误差 `{ledger.get('closure_error_human', '0 B')}`）",
-        f"- **Agent 模型**：`{data['ai'].get('model_used', 'unknown')}`（{data['ai'].get('turns', 0)} 轮推理 · 调用 {data['ai'].get('tools_called', 0)} 次只读探针 · 总耗时 `{data['total_ms'] / 1000:.1f}s`）",
+        f"- 扫描于 {data['generated_at']}",
+        f"- 磁盘总容量 `{vol['total_human']}`，已用 `{vol['used_human']}`（`{vol['used_pct']}%`），剩余 `{vol['avail_human']}`",
+        f"- 分析模式 `{data['ai'].get('model_used', 'unknown')}`（{data['ai'].get('turns', 0)} 轮推理 · 调用 {data['ai'].get('tools_called', 0)} 次只读探针 · 总耗时 `{data['total_ms'] / 1000:.1f}s`）",
         "",
-        f"## 核心结论：{data['headline']}",
+        f"## {data['headline']}",
         "",
         data["summary"],
         "",
-        "## 100% APFS 容器空间对账表",
+        "## 磁盘占用估算",
+        "",
+        f"- {coverage_note}",
+        f"- 未归因 {ledger.get('unattributed_human', '未知')}，超出容量的文件估算 {ledger.get('overlap_human', '未知')}。文件占用不代表可回收空间。",
+        "",
         "| 构成项 | 体积 | 占比 | 说明 |",
         "| :--- | ---: | ---: | :--- |",
     ]
@@ -1824,7 +1646,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         lines.append("")
 
     for tier_key, tier_title in [
-        ("safe", "🟢 可放心清理"),
+        ("safe", "🟢 缓存候选"),
         ("review", "🟡 建议确认 / 可搬外接盘"),
         ("protected", "🔴 保护禁删（含外科子项解剖）"),
     ]:
@@ -1881,9 +1703,8 @@ def main() -> int:
         return 0 if res.get("ok") else 1
 
     if cmd == "report":
-        sf = Path(args.scan_file) if args.scan_file else (CACHE_DIR / "last_scan_latest.json")
-        data = json.loads(sf.read_text(encoding="utf-8"))
-        Path(args.md_out).write_text(render_markdown(data), encoding="utf-8")
+        data = read_snapshot(args.scan_file)
+        atomic_write(Path(args.md_out), render_markdown(data).encode("utf-8"))
         sys.stdout.write(json.dumps({"ok": True, "path": args.md_out}, ensure_ascii=False) + "\n")
         return 0
 
@@ -1897,9 +1718,9 @@ def main() -> int:
     )
 
     if getattr(args, "out", None):
-        Path(args.out).write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write(Path(args.out), json_bytes(res))
     if getattr(args, "md_out", None):
-        Path(args.md_out).write_text(render_markdown(res), encoding="utf-8")
+        atomic_write(Path(args.md_out), render_markdown(res).encode("utf-8"))
 
     if getattr(args, "stream_progress", False):
         emit_event(True, {"event": "result", "data": res})
@@ -1910,4 +1731,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"MacPulse: {exc}", file=sys.stderr)
+        raise SystemExit(1)

@@ -1,0 +1,339 @@
+{
+  "baseline_commit": "cff2863",
+  "public_baseline_commit": "a8038f3",
+  "workload": "5200 x 4096 B regular files",
+  "order": [
+    "old",
+    "new",
+    "new",
+    "old",
+    "old",
+    "new"
+  ],
+  "arch": "arm64",
+  "unit": "microseconds except fields with explicit units",
+  "native": {
+    "median": {
+      "fresh_us": {
+        "old": 79.5,
+        "new": 82.0,
+        "old_over_new": 0.9695
+      },
+      "burst_us": {
+        "old": 11.11,
+        "new": 8.3782,
+        "old_over_new": 1.3261
+      },
+      "network_burst_us": {
+        "old": 1.9154,
+        "new": 0.0153,
+        "old_over_new": 125.1895
+      },
+      "health_level_us": {
+        "old": 0.175204,
+        "new": 0.0047,
+        "old_over_new": 37.2774
+      },
+      "proc_init_and_first_sample_us": {
+        "old": 2344.541,
+        "new": 2343.042,
+        "old_over_new": 1.0006
+      }
+    },
+    "runs": {
+      "old": [
+        {
+          "samples": 31,
+          "fresh_us": 79.5,
+          "burst_us": 9.5587,
+          "network_burst_us": 1.5525,
+          "health_level_us": 0.145008,
+          "proc_init_and_first_sample_us": 2079.875
+        },
+        {
+          "samples": 31,
+          "fresh_us": 72.75,
+          "burst_us": 11.11,
+          "network_burst_us": 1.9154,
+          "health_level_us": 0.18655,
+          "proc_init_and_first_sample_us": 2347.666
+        },
+        {
+          "samples": 31,
+          "fresh_us": 88.75,
+          "burst_us": 12.0,
+          "network_burst_us": 2.0413,
+          "health_level_us": 0.175204,
+          "proc_init_and_first_sample_us": 2344.541
+        }
+      ],
+      "new": [
+        {
+          "samples": 31,
+          "fresh_us": 75.375,
+          "burst_us": 7.9292,
+          "network_burst_us": 0.0092,
+          "health_level_us": 0.002829,
+          "proc_init_and_first_sample_us": 1963.584
+        },
+        {
+          "samples": 31,
+          "fresh_us": 82.667,
+          "burst_us": 9.0066,
+          "network_burst_us": 0.0153,
+          "health_level_us": 0.0047,
+          "proc_init_and_first_sample_us": 2455.416
+        },
+        {
+          "samples": 31,
+          "fresh_us": 82.0,
+          "burst_us": 8.3782,
+          "network_burst_us": 0.0153,
+          "health_level_us": 0.004721,
+          "proc_init_and_first_sample_us": 2343.042
+        }
+      ]
+    }
+  },
+  "python_3_9_6": {
+    "median": {
+      "discover_us": {
+        "old": 115772.334,
+        "new": 2879.666,
+        "old_over_new": 40.2034
+      },
+      "inspect_us": {
+        "old": 12473.083,
+        "new": 1.62,
+        "old_over_new": 7699.434
+      },
+      "scan_and_inspect_us": {
+        "old": 34508.75,
+        "new": 17931.416,
+        "old_over_new": 1.9245
+      },
+      "wide_scan_us": {
+        "old": 179031.166,
+        "new": 72167.833,
+        "old_over_new": 2.4808
+      },
+      "nested_scan_us": {
+        "old": 20573.666,
+        "new": 18876.917,
+        "old_over_new": 1.0899
+      },
+      "wide_probe_peak_bytes": {
+        "old": 5440587,
+        "new": 14096,
+        "old_over_new": 385.9667
+      }
+    },
+    "runs": {
+      "old": [
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 121586.834,
+          "inspect_us": 12473.083,
+          "scan_and_inspect_us": 34508.75,
+          "wide_scan_us": 167787.25,
+          "nested_scan_us": 20506.833,
+          "wide_probe_peak_bytes": 5440587
+        },
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 115772.334,
+          "inspect_us": 12378.917,
+          "scan_and_inspect_us": 33895.5,
+          "wide_scan_us": 179031.166,
+          "nested_scan_us": 20573.666,
+          "wide_probe_peak_bytes": 5440587
+        },
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 111787.375,
+          "inspect_us": 13560.709,
+          "scan_and_inspect_us": 34738.292,
+          "wide_scan_us": 180542.042,
+          "nested_scan_us": 21807.625,
+          "wide_probe_peak_bytes": 5440587
+        }
+      ],
+      "new": [
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 2838.166,
+          "inspect_us": 1.62,
+          "scan_and_inspect_us": 17502.417,
+          "wide_scan_us": 69335.0,
+          "nested_scan_us": 18876.917,
+          "wide_probe_peak_bytes": 14096
+        },
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 2879.666,
+          "inspect_us": 1.611,
+          "scan_and_inspect_us": 17931.416,
+          "wide_scan_us": 72167.833,
+          "nested_scan_us": 18062.917,
+          "wide_probe_peak_bytes": 13576
+        },
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 3349.459,
+          "inspect_us": 2.237,
+          "scan_and_inspect_us": 19085.625,
+          "wide_scan_us": 74296.5,
+          "nested_scan_us": 20594.166,
+          "wide_probe_peak_bytes": 14096
+        }
+      ]
+    }
+  },
+  "python_3_14_4": {
+    "median": {
+      "discover_us": {
+        "old": 71826.792,
+        "new": 2282.042,
+        "old_over_new": 31.4748
+      },
+      "inspect_us": {
+        "old": 10120.167,
+        "new": 0.905,
+        "old_over_new": 11182.505
+      },
+      "scan_and_inspect_us": {
+        "old": 39008.459,
+        "new": 14391.875,
+        "old_over_new": 2.7105
+      },
+      "wide_scan_us": {
+        "old": 120797.084,
+        "new": 53946.334,
+        "old_over_new": 2.2392
+      },
+      "nested_scan_us": {
+        "old": 28267.667,
+        "new": 15251.209,
+        "old_over_new": 1.8535
+      },
+      "wide_probe_peak_bytes": {
+        "old": 4793530,
+        "new": 9840,
+        "old_over_new": 487.1474
+      }
+    },
+    "runs": {
+      "old": [
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 71826.792,
+          "inspect_us": 9967.791,
+          "scan_and_inspect_us": 37704.5,
+          "wide_scan_us": 122114.542,
+          "nested_scan_us": 28267.667,
+          "wide_probe_peak_bytes": 4793530
+        },
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 73235.916,
+          "inspect_us": 11372.833,
+          "scan_and_inspect_us": 39008.459,
+          "wide_scan_us": 120797.084,
+          "nested_scan_us": 28876.25,
+          "wide_probe_peak_bytes": 4793530
+        },
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 70193.917,
+          "inspect_us": 10120.167,
+          "scan_and_inspect_us": 39368.959,
+          "wide_scan_us": 114982.042,
+          "nested_scan_us": 27736.916,
+          "wide_probe_peak_bytes": 4793530
+        }
+      ],
+      "new": [
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 2428.083,
+          "inspect_us": 1.092,
+          "scan_and_inspect_us": 14391.875,
+          "wide_scan_us": 55760.917,
+          "nested_scan_us": 14382.542,
+          "wide_probe_peak_bytes": 9840
+        },
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 2226.834,
+          "inspect_us": 0.898,
+          "scan_and_inspect_us": 15830.0,
+          "wide_scan_us": 53946.334,
+          "nested_scan_us": 15492.958,
+          "wide_probe_peak_bytes": 9840
+        },
+        {
+          "files": 5200,
+          "bytes": 21299200,
+          "rounds": 7,
+          "discover_us": 2282.042,
+          "inspect_us": 0.905,
+          "scan_and_inspect_us": 13373.833,
+          "wide_scan_us": 53217.625,
+          "nested_scan_us": 15251.209,
+          "wide_probe_peak_bytes": 9840
+        }
+      ]
+    }
+  },
+  "verification_python_3_14_4": {
+    "files": 5200,
+    "old_verified": 3,
+    "new_verified": 5200,
+    "median_ms": [
+      14.680499999999999,
+      228.4615
+    ],
+    "old_ms": [
+      17.288,
+      14.546,
+      14.482,
+      14.815,
+      14.479,
+      15.512
+    ],
+    "new_ms": [
+      258.404,
+      231.597,
+      232.631,
+      225.326,
+      222.424,
+      222.995
+    ],
+    "altered_file_detected": [
+      false,
+      true
+    ]
+  }
+}

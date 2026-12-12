@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""
-MacPulse v3.0 — Zero-Gap APFS Container Ledger & External Volume Topology.
-
-Closes 100% of container capacity using `diskutil apfs list -plist`,
-`tmutil listlocalsnapshots`, and `/sbin/mount` so there is never an
-unexplained "missing 120 GB" black hole.
-"""
+"""Read measured capacity and show unmatched or overlapping file estimates."""
 
 from __future__ import annotations
 
@@ -68,20 +62,21 @@ def _get_apfs_container_for_root() -> dict[str, Any] | None:
             return None
         pl = plistlib.loads(p.stdout)
         containers = pl.get("Containers") or []
-        target_c = None
-        for c in containers:
-            vols = c.get("Volumes") or []
-            if any("Data" in (v.get("Roles") or []) or v.get("MountPoint") == "/System/Volumes/Data" for v in vols):
-                target_c = c
-                break
-        if not target_c and containers:
-            target_c = containers[0]
-        if not target_c:
+        # An external boot clone can also have a Data role. Require the
+        # actual mount point or the slice returned for the running system.
+        matches = [(c, v) for c in containers for v in (c.get("Volumes") or [])
+                   if v.get("MountPoint") == "/System/Volumes/Data" or
+                   (dev_slice and v.get("DeviceIdentifier") == os.path.basename(dev_slice))]
+        if len(matches) != 1:
             return None
-
+        target_c, target_data = matches[0]
+        if target_c.get("CapacityCeiling") is None or target_c.get("CapacityFree") is None:
+            return None
         ceiling = int(target_c.get("CapacityCeiling") or 0)
         free = int(target_c.get("CapacityFree") or 0)
-        container_used = max(0, ceiling - free)
+        if not 0 <= free <= ceiling or not ceiling:
+            return None
+        container_used = ceiling - free
 
         sibling_vols: list[dict[str, Any]] = []
         data_consumed = 0
@@ -90,7 +85,7 @@ def _get_apfs_container_for_root() -> dict[str, Any] | None:
             roles = list(v.get("Roles") or [])
             used = int(v.get("CapacityInUse") or v.get("CapacityConsumed") or 0)
             name = str(v.get("Name") or v.get("DeviceIdentifier") or "Volume")
-            is_data = ("Data" in roles) or (v.get("MountPoint") == "/System/Volumes/Data")
+            is_data = v is target_data
             if is_data:
                 data_consumed = used
             else:
@@ -142,8 +137,11 @@ def get_mounted_external_volumes(exclude_path: str = "") -> list[dict[str, Any]]
     vol_root = Path("/Volumes")
     if not vol_root.exists():
         return vols
-    for entry in sorted(vol_root.iterdir()):
-        if not entry.is_dir() or entry.is_symlink():
+    for ep, fs_type in sorted(fs_map.items()):
+        entry = Path(ep)
+        if entry.parent != vol_root or fs_type not in ("apfs", "hfs", "exfat", "msdos"):
+            continue
+        if entry.is_symlink() or not entry.is_dir():
             continue
         if entry.name in ("Recovery", "Preboot", "VM", "Update"):
             continue
@@ -152,11 +150,12 @@ def get_mounted_external_volumes(exclude_path: str = "") -> list[dict[str, Any]]
             continue
         try:
             vst = os.statvfs(ep)
+            if vst.f_flag & os.ST_RDONLY or not os.access(ep, os.W_OK):
+                continue
             total = vst.f_frsize * vst.f_blocks
             avail = vst.f_frsize * vst.f_bavail
             if total < 10_000_000_000:
                 continue
-            fs_type = fs_map.get(ep, "unknown")
             vols.append(
                 {
                     "name": entry.name,
@@ -193,20 +192,9 @@ def get_volume_overview(volume_path: str) -> dict[str, Any]:
     snapshots = list_local_snapshots(vol)
     other_volumes = get_mounted_external_volumes(exclude_path=vol)
 
-    # Also measure ~/.Trash size quickly so UI can warn if Trash holds huge space
+    # The inventory already traverses ~/.Trash. Populate its size from
+    # that pass, even if it does not make the visible top N.
     trash_bytes = 0
-    trash_dir = Path.home() / ".Trash"
-    if vol == "/" and trash_dir.is_dir():
-        try:
-            for root_d, _dirs, files in os.walk(trash_dir):
-                for fn in files:
-                    try:
-                        trash_bytes += os.lstat(os.path.join(root_d, fn)).st_blocks * 512
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-
     return {
         "name": vol_name,
         "path": vol,
@@ -232,38 +220,25 @@ def build_closed_ledger(
     long_tail_count: int,
     unreadable_count: int,
 ) -> dict[str, Any]:
-    """
-    Build a 100% closed container accounting ledger (error < 0.2 GB):
-      total = system_vm + safe + review + protected + long_tail + snapshot_tcc + free
-    """
-    total = int(volume["total_bytes"])
-    free = int(volume["avail_bytes"])
+    """Keep measured bytes intact. Never present the remainder as measured snapshots."""
+    total = max(0, int(volume["total_bytes"]))
+    free = min(total, max(0, int(volume["avail_bytes"])))
+    used = total - free
     apfs = volume.get("apfs_container")
-
     safe_b = sum(it["physical_bytes"] for it in diagnosed_items if it["tier"] == "safe")
     review_b = sum(it["physical_bytes"] for it in diagnosed_items if it["tier"] == "review")
     prot_b = sum(it["physical_bytes"] for it in diagnosed_items if it["tier"] == "protected")
     top_sum = safe_b + review_b + prot_b
-
     long_tail_b = max(0, all_measured_bytes - top_sum)
-
-    if apfs and apfs.get("data_consumed_bytes", 0) > 0:
-        system_vm_b = int(apfs["system_vm_bytes"])
-        data_consumed = int(apfs["data_consumed_bytes"])
-        # Clamp scanned sum against real Data volume consumed (handles APFS clones/compression)
-        if top_sum + long_tail_b > data_consumed:
-            long_tail_b = max(0, data_consumed - top_sum)
-        snapshot_tcc_b = max(0, data_consumed - top_sum - long_tail_b)
-        accounted_used = system_vm_b + top_sum + long_tail_b + snapshot_tcc_b
-        # Tiny APFS container metadata overhead (< 0.3 GB) folded into system_vm for exact closure
-        container_delta = max(0, (total - free) - accounted_used)
-        system_vm_b += container_delta
-    else:
-        system_vm_b = 0
-        used_total = max(0, total - free)
-        if top_sum + long_tail_b > used_total:
-            long_tail_b = max(0, used_total - top_sum)
-        snapshot_tcc_b = max(0, used_total - top_sum - long_tail_b)
+    system_vm_b = max(0, int((apfs or {}).get("system_vm_bytes", 0)))
+    file_bytes = top_sum + long_tail_b
+    data_used = (apfs or {}).get("data_consumed_bytes")
+    data_budget = max(0, used - system_vm_b)
+    if data_used:
+        data_budget = min(data_budget, int(data_used))
+    overlap = max(0, file_bytes - data_budget)
+    # Includes any unmeasured container metadata. Do not fold this into VM.
+    snapshot_tcc_b = max(0, used - system_vm_b - min(file_bytes, data_budget))
 
     segments = [
         {
@@ -276,7 +251,7 @@ def build_closed_ledger(
         },
         {
             "key": "safe",
-            "label": "可放心清理",
+            "label": "缓存候选",
             "bytes": safe_b,
             "human": fmt_bytes(safe_b),
             "pct": round(safe_b * 100.0 / max(1, total), 1),
@@ -308,11 +283,11 @@ def build_closed_ledger(
         },
         {
             "key": "snapshot_tcc",
-            "label": "快照/权限盲区",
+            "label": "未归因",
             "bytes": snapshot_tcc_b,
             "human": fmt_bytes(snapshot_tcc_b),
             "pct": round(snapshot_tcc_b * 100.0 / max(1, total), 1),
-            "detail": f"APFS 本地快照({len(volume.get('local_snapshots') or [])}个)、Spotlight 索引与 {unreadable_count} 处受保护系统目录",
+            "detail": f"容量差额，含未扫描范围、共享块、元数据等。发现快照 {len(volume.get('local_snapshots') or [])} 个，读取异常 {unreadable_count} 次",
         },
         {
             "key": "free",
@@ -320,7 +295,7 @@ def build_closed_ledger(
             "bytes": free,
             "human": fmt_bytes(free),
             "pct": round(free * 100.0 / max(1, total), 1),
-            "detail": "APFS 容器立即可用物理空闲空间",
+            "detail": "系统返回的可用容量",
         },
     ]
 
@@ -334,6 +309,11 @@ def build_closed_ledger(
         "used_human": fmt_bytes(max(0, total - free)),
         "free_bytes": free,
         "free_human": fmt_bytes(free),
+        "file_bytes": file_bytes,
+        "unattributed_bytes": snapshot_tcc_b,
+        "unattributed_human": fmt_bytes(snapshot_tcc_b),
+        "overlap_bytes": overlap,
+        "overlap_human": fmt_bytes(overlap),
         "closure_error_bytes": closure_error,
         "closure_error_human": fmt_bytes(closure_error),
         "segments": segments,
@@ -342,7 +322,7 @@ def build_closed_ledger(
 
 def _system_vm_detail(apfs: dict[str, Any] | None) -> str:
     if not apfs:
-        return "非系统启动盘"
+        return "未取得启动卷容器明细"
     parts = []
     for v in apfs.get("volumes") or []:
         if not v.get("is_data") and v.get("used_bytes", 0) >= 100_000_000:
