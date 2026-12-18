@@ -6,7 +6,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface MPWidgetController : NSObject <NSWindowDelegate>
 
-@property (nonatomic, readonly) MPDashboardView *dashboardView;
+/* Access never creates an AppKit object. Bind the hook before showIfEnabled. */
+@property (nonatomic, readonly, nullable) MPDashboardView *dashboardView;
+@property (nonatomic, copy, nullable) void (^onDashboardCreated)(MPDashboardView *dashboard);
 @property (nonatomic, readonly) BOOL isActuallyVisible;
 @property (nonatomic, copy, nullable) void (^onVisibilityChange)(BOOL actuallyVisible);
 
@@ -20,6 +22,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)applyPlacementMode:(MPPlacementMode)mode;
 - (void)resetToDefaultPositionAnimated:(BOOL)animate;
 - (void)updateHeightTo:(CGFloat)newHeight animated:(BOOL)animated;
+- (void)flushPendingPosition;
 
 @end
 

@@ -2,27 +2,34 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ "${1:-}" != "--legacy-v1" ]]; then
+    cat >&2 <<'EOF'
+错误：scripts/build.sh 是已归档的 MacPulse v1 SwiftUI 构建脚本，默认禁止执行以免清空 build/ 或将 /Applications/MacPulse.app 降级回 v1.0.0。
+请改用 v4 构建与安装入口：
+  仅构建：        bash v2/scripts/build_v2.sh
+  构建并安装启动：bash service/macpulse-service.sh build-install
+如确需编译历史 v1 基线，请显式传入 --legacy-v1（仅输出到 build/legacy-v1/，不触碰 /Applications/MacPulse.app）。
+EOF
+    exit 2
+fi
+
 APP_NAME="MacPulse"
 BUNDLE_ID="com.giftedprofessor.macpulse"
-BUILD_DIR="$ROOT_DIR/build"
+BUILD_DIR="$ROOT_DIR/build/legacy-v1"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RES_DIR="$CONTENTS_DIR/Resources"
 
-INSTALL_TO_APPS=0
-if [[ "${1:-}" == "--install" ]]; then
-    INSTALL_TO_APPS=1
-fi
-
-echo "==> Cleaning build dir..."
+echo "==> Cleaning legacy v1 build dir ($BUILD_DIR)..."
 rm -rf "$BUILD_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 echo "==> Generating app icon..."
 bash "$ROOT_DIR/scripts/build_icon.sh" "$BUILD_DIR" "$RES_DIR/AppIcon.icns"
 
-echo "==> Compiling Swift sources (arm64 release)..."
+echo "==> Compiling legacy v1 Swift sources (arm64 release)..."
 swiftc \
     -O \
     -parse-as-library \
@@ -72,17 +79,5 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 
 echo "==> Ad-hoc code signing..."
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
-
-echo "==> Built: $APP_BUNDLE"
-
-if [[ "$INSTALL_TO_APPS" -eq 1 ]]; then
-    echo "==> Stopping existing MacPulse if running..."
-    pkill -x "$APP_NAME" 2>/dev/null || true
-    sleep 0.3
-    echo "==> Installing to /Applications/$APP_NAME.app..."
-    rm -rf "/Applications/$APP_NAME.app"
-    ditto "$APP_BUNDLE" "/Applications/$APP_NAME.app"
-    codesign --force --deep --sign - "/Applications/$APP_NAME.app" >/dev/null 2>&1 || true
-    echo "==> Installed successfully: /Applications/$APP_NAME.app"
-fi
+codesign --force --sign - "$APP_BUNDLE"
+echo "==> Built legacy v1: $APP_BUNDLE (not installed)"

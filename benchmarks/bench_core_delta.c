@@ -22,7 +22,9 @@ static double p50(uint64_t *times, int n) {
 
 int main(void) {
     uint64_t fresh[SAMPLES], burst[SAMPLES], levels[SAMPLES], first_proc[SAMPLES], network[SAMPLES];
-    assert(mp_engine_init(&engine) == 0);
+    int initialized = mp_engine_init(&engine);
+    assert(initialized == 0);
+    if (initialized) return 1;
     struct timespec delay = {0, 210000000};
     for (int k = 0; k < SAMPLES; k++) {
         nanosleep(&delay, NULL);
@@ -30,6 +32,7 @@ int main(void) {
         uint32_t flags = mp_tick(&engine, MP_SAMPLE_FULL);
         fresh[k] = now() - t;
         assert((flags & MP_SAMPLE_FULL) == MP_SAMPLE_FULL);
+        if ((flags & MP_SAMPLE_FULL) != MP_SAMPLE_FULL) return 1;
         t = now();
         for (int i = 0; i < 1000; i++) mp_tick(&engine, MP_SAMPLE_FULL);
         burst[k] = now() - t;
@@ -50,12 +53,14 @@ int main(void) {
         t = now();
         mp_engine_t *proc = calloc(1, sizeof *proc);
         assert(proc);
+        if (!proc) return 1;
 #ifdef MP_PREVIOUS
         mp_engine_init(proc);
 #endif
         mp_tick(proc, MP_SAMPLE_PROCS);
         first_proc[k] = now() - t;
         assert(proc->proc_scanned > 0);
+        if (!proc->proc_scanned) return 1;
         mp_engine_destroy(proc);
         free(proc);
     }

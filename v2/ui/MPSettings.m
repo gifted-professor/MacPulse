@@ -1,4 +1,7 @@
 #import "MPSettings.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 NSNotificationName const MPSettingsDidChangeNotification = @"MPSettingsDidChangeNotification";
 
@@ -13,6 +16,11 @@ static NSString *const kKeyWidgetPosX      = @"widgetPosX";
 static NSString *const kKeyWidgetPosTopY   = @"widgetPosTopY";
 static NSString *const kKeyLaunchAtLogin   = @"launchAtLogin"; /* notification payload only */
 static NSString *const kKeyShowAIQuota     = @"showAIQuota";   /* v2.1 */
+static NSString *const kKeyShowVpsTraffic   = @"showVpsTraffic";   /* v3.2 */
+static NSString *const kKeyEnableLocalAPI   = @"enableLocalAPI";   /* v3.3 */
+static NSString *const kKeyEnableTailscaleAPI = @"enableTailscaleAPI"; /* v3.3 */
+static NSString *const kKeyEnableSystemAlerts = @"enableSystemAlerts"; /* v4.1 */
+static NSString *const kKeyAlertAuthorization = @"alertAuthorization"; /* notification payload only */
 
 /* ---- LaunchAgent (same label / path / payload as v1 LaunchAtLoginManager) ---- */
 static NSString *const kLaunchAgentLabel = @"com.giftedprofessor.macpulse";
@@ -42,6 +50,7 @@ static NSString *MPThemeRaw(MPGlassTheme t) {
     switch (t) {
         case MPGlassThemeObsidian: return @"obsidian";
         case MPGlassThemeFrosted:  return @"frosted";
+        case MPGlassThemeHighContrast: return @"high_contrast";
         case MPGlassThemeMidnight:
         default:                   return @"midnight";
     }
@@ -49,6 +58,7 @@ static NSString *MPThemeRaw(MPGlassTheme t) {
 static MPGlassTheme MPThemeFromRaw(NSString *raw) {
     if ([raw isEqualToString:@"obsidian"]) return MPGlassThemeObsidian;
     if ([raw isEqualToString:@"frosted"])  return MPGlassThemeFrosted;
+    if ([raw isEqualToString:@"high_contrast"]) return MPGlassThemeHighContrast;
     return MPGlassThemeMidnight;
 }
 
@@ -63,6 +73,10 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
 @synthesize menuBarStyle = _menuBarStyle;
 @synthesize glassTheme = _glassTheme;
 @synthesize showAIQuota = _showAIQuota;
+@synthesize showVpsTraffic = _showVpsTraffic;
+@synthesize enableLocalAPI = _enableLocalAPI;
+@synthesize enableTailscaleAPI = _enableTailscaleAPI;
+@synthesize enableSystemAlerts = _enableSystemAlerts;
 
 + (instancetype)shared {
     static MPSettings *instance;
@@ -100,6 +114,16 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
         } else {
             _showAIQuota = [_defaults boolForKey:kKeyShowAIQuota];
         }
+
+        if ([_defaults objectForKey:kKeyShowVpsTraffic] == nil) {
+            _showVpsTraffic = YES;
+        } else {
+            _showVpsTraffic = [_defaults boolForKey:kKeyShowVpsTraffic];
+        }
+
+        _enableLocalAPI = ([_defaults objectForKey:kKeyEnableLocalAPI] == nil) ? YES : [_defaults boolForKey:kKeyEnableLocalAPI];
+        _enableTailscaleAPI = ([_defaults objectForKey:kKeyEnableTailscaleAPI] == nil) ? YES : [_defaults boolForKey:kKeyEnableTailscaleAPI];
+        _enableSystemAlerts = ([_defaults objectForKey:kKeyEnableSystemAlerts] == nil) ? YES : [_defaults boolForKey:kKeyEnableSystemAlerts];
     }
     return self;
 }
@@ -169,6 +193,54 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
     [self postChangeForKey:kKeyShowAIQuota];
 }
 
+- (void)setShowVpsTraffic:(BOOL)showVpsTraffic {
+    showVpsTraffic = showVpsTraffic ? YES : NO;
+    if (_showVpsTraffic == showVpsTraffic) return;
+    _showVpsTraffic = showVpsTraffic;
+    [_defaults setBool:showVpsTraffic forKey:kKeyShowVpsTraffic];
+    [self postChangeForKey:kKeyShowVpsTraffic];
+}
+
+- (void)setEnableLocalAPI:(BOOL)enableLocalAPI {
+    enableLocalAPI = enableLocalAPI ? YES : NO;
+    if (_enableLocalAPI == enableLocalAPI) return;
+    _enableLocalAPI = enableLocalAPI;
+    [_defaults setBool:enableLocalAPI forKey:kKeyEnableLocalAPI];
+    [self postChangeForKey:kKeyEnableLocalAPI];
+}
+
+- (void)setEnableTailscaleAPI:(BOOL)enableTailscaleAPI {
+    enableTailscaleAPI = enableTailscaleAPI ? YES : NO;
+    if (_enableTailscaleAPI == enableTailscaleAPI) return;
+    _enableTailscaleAPI = enableTailscaleAPI;
+    [_defaults setBool:enableTailscaleAPI forKey:kKeyEnableTailscaleAPI];
+    [self postChangeForKey:kKeyEnableTailscaleAPI];
+}
+
+- (void)setEnableSystemAlerts:(BOOL)enableSystemAlerts {
+    enableSystemAlerts = enableSystemAlerts ? YES : NO;
+    if (_enableSystemAlerts == enableSystemAlerts) return;
+    _enableSystemAlerts = enableSystemAlerts;
+    [_defaults setBool:enableSystemAlerts forKey:kKeyEnableSystemAlerts];
+    [self postChangeForKey:kKeyEnableSystemAlerts];
+}
+
+#pragma mark - Notification permission (live, never stored)
+
+static MPAlertAuthorization sAlertAuthorization = MPAlertAuthorizationUnavailable;
+static void (^sResolveAlertAuthorization)(void);
+
++ (MPAlertAuthorization)alertAuthorization { return sAlertAuthorization; }
++ (void)setAlertAuthorization:(MPAlertAuthorization)state {
+    if (sAlertAuthorization == state) return;
+    sAlertAuthorization = state;
+    [[NSNotificationCenter defaultCenter] postNotificationName:MPSettingsDidChangeNotification
+                                                        object:nil
+                                                      userInfo:@{ @"key": kKeyAlertAuthorization }];
+}
++ (void (^)(void))resolveAlertAuthorization { return sResolveAlertAuthorization; }
++ (void)setResolveAlertAuthorization:(void (^)(void))block { sResolveAlertAuthorization = [block copy]; }
+
 #pragma mark - Launch at login (LaunchAgent plist, v1-compatible)
 
 + (NSURL *)launchAgentURL {
@@ -185,37 +257,106 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
 }
 
 - (BOOL)launchAtLogin {
-    return [[NSFileManager defaultManager] fileExistsAtPath:[MPSettings launchAgentURL].path];
+    return [[NSFileManager defaultManager] fileExistsAtPath:[self.class launchAgentURL].path];
+}
+
++ (NSURL *)launchLogDirectory {
+    return [NSFileManager.defaultManager.homeDirectoryForCurrentUser
+            URLByAppendingPathComponent:@"Library/Logs/MacPulse" isDirectory:YES];
+}
+
+static BOOL MPPrepareLogDirectory(NSURL *url) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm createDirectoryAtURL:url withIntermediateDirectories:YES
+                       attributes:@{NSFilePosixPermissions: @0700} error:NULL]) return NO;
+    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NO;
+    struct stat st;
+    BOOL ok = fstat(fd, &st) == 0 && st.st_uid == getuid() && fchmod(fd, 0700) == 0;
+    for (NSString *name in @[@"macpulse.out.log", @"macpulse.err.log"]) {
+        if (fstatat(fd, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink != 1) ok = NO;
+        } else if (errno != ENOENT) ok = NO;
+    }
+    close(fd);
+    return ok;
+}
+
+/* Never evaluate a shell command or pass a path through interpolation. */
+- (int)runLaunchctl:(NSArray<NSString *> *)arguments {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
+    task.arguments = arguments;
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    if (![task launchAndReturnError:NULL]) return -1;
+    [task waitUntilExit];
+    return task.terminationStatus;
+}
+
+- (BOOL)isSelfHostedLaunchAgent {
+    const char *svc = getenv("XPC_SERVICE_NAME");
+    return svc != NULL && strcmp(svc, kLaunchAgentLabel.UTF8String) == 0;
 }
 
 - (void)setLaunchAtLogin:(BOOL)launchAtLogin {
     BOOL current = self.launchAtLogin;
+    BOOL selfHosted = [self isSelfHostedLaunchAgent];
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSURL *url = [MPSettings launchAgentURL];
+    NSURL *url = [self.class launchAgentURL];
+    NSString *domain = [NSString stringWithFormat:@"gui/%u", getuid()];
+    NSString *target = [domain stringByAppendingPathComponent:kLaunchAgentLabel];
+    NSData *old = current ? [NSData dataWithContentsOfURL:url] : nil;
+    if (current && !old) return;
+    int status = 0;
 
     if (launchAtLogin) {
-        [fm createDirectoryAtURL:[url URLByDeletingLastPathComponent]
-     withIntermediateDirectories:YES
-                      attributes:nil
-                           error:NULL];
+        NSURL *logs = [self.class launchLogDirectory];
+        if (!MPPrepareLogDirectory(logs) ||
+            ![fm createDirectoryAtURL:[url URLByDeletingLastPathComponent]
+          withIntermediateDirectories:YES attributes:nil error:NULL]) {
+            NSLog(@"MacPulse 无法创建安全的日志或 LaunchAgent 目录");
+            return;
+        }
         NSDictionary *plist = @{
             @"Label": kLaunchAgentLabel,
-            @"ProgramArguments": @[ [MPSettings launchExecutablePath] ],
+            @"ProgramArguments": @[ [self.class launchExecutablePath] ],
             @"RunAtLoad": @YES,
-            @"KeepAlive": @NO,
+            @"KeepAlive": @{ @"SuccessfulExit": @NO },
             @"ProcessType": @"Interactive",
-            @"StandardOutPath": @"/tmp/macpulse.out.log",
-            @"StandardErrorPath": @"/tmp/macpulse.err.log",
+            @"StandardOutPath": [logs URLByAppendingPathComponent:@"macpulse.out.log"].path,
+            @"StandardErrorPath": [logs URLByAppendingPathComponent:@"macpulse.err.log"].path,
         };
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:plist
                                                                   format:NSPropertyListXMLFormat_v1_0
                                                                  options:0
                                                                    error:NULL];
-        if (data) [data writeToURL:url options:NSDataWritingAtomic error:NULL];
-    } else if (current) {
-        /* Runtime user toggle: removing our own LaunchAgent plist is the standard
-         * macOS launch-at-login disable path (identical to v1 behaviour). */
-        [fm removeItemAtURL:url error:NULL];
+        if (![data writeToURL:url options:NSDataWritingAtomic error:NULL]) return;
+        /* Clear any prior launchd disable override before loading or continuing self-hosted. */
+        int enabled = [self runLaunchctl:@[@"enable", target]];
+        if (selfHosted) {
+            /* Nothing else registers the job here. If the override stays, the next login skips it. */
+            status = enabled;
+        } else {
+            status = [self runLaunchctl:@[@"bootstrap", domain, url.path]];
+            if (status && [self runLaunchctl:@[@"print", target]] == 0) status = 0;
+        }
+    } else {
+        if (current && ![fm removeItemAtURL:url error:NULL]) return;
+        if (selfHosted) {
+            /* Never bootout ourselves on the main thread (deadlocks / self-kills the running agent). */
+            status = [self runLaunchctl:@[@"disable", target]];
+        } else {
+            status = [self runLaunchctl:@[@"bootout", target]];
+            if (status && [self runLaunchctl:@[@"print", target]] == 113) status = 0;
+        }
+    }
+    if (status) {
+        /* Keep the toggle consistent with launchd if registration failed. */
+        if (old) [old writeToURL:url options:NSDataWritingAtomic error:NULL];
+        else if (launchAtLogin) [fm removeItemAtURL:url error:NULL];
+        NSString *op = launchAtLogin ? (selfHosted ? @"enable" : @"bootstrap") : (selfHosted ? @"disable" : @"bootout");
+        NSLog(@"MacPulse launchctl %@ failed (%d)", op, status);
     }
 
     if (self.launchAtLogin != current) [self postChangeForKey:kKeyLaunchAtLogin];

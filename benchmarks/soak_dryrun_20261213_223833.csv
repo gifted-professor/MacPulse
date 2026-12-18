@@ -1,0 +1,2 @@
+elapsed_s,pid,pcpu,rss_kb,cpu_time,footprint_mb,peak_footprint_mb,leaks_count,open_fds,reqs_ok,reqs_304,reqs_err,local_p50_ms,local_p99_ms,ts_p50_ms,ts_p99_ms
+4,94109,0.8,101424,0:01.28,26.0,28.1,0,40,65,103,0,0.363,0.746,0.423,4.28

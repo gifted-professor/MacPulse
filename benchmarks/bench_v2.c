@@ -67,6 +67,7 @@ static stats_t bench(uint32_t flags, int iters, int warmup) {
          * use bench_core_delta.c for real 210 ms cadence and short bursts. */
         if (flags & MP_SAMPLE_CPU_MEM) g_engine.cpu_last_ns = 0;
         if (flags & MP_SAMPLE_NETWORK) g_engine.net_last_ns = 0;
+        if (flags & MP_SAMPLE_PROCS) g_engine.proc_last_ns = 0;
         uint64_t t0 = mach_absolute_time();
         mp_tick(&g_engine, flags);
         uint64_t t1 = mach_absolute_time();

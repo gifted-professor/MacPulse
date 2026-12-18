@@ -3,7 +3,10 @@
 <plist version="1.0">
 <dict>
 	<key>KeepAlive</key>
-	<false/>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
 	<key>Label</key>
 	<string>com.giftedprofessor.macpulse</string>
 	<key>ProcessType</key>
@@ -14,9 +17,10 @@
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
+	<!-- macpulse-service.sh renders absolute paths before bootstrap. -->
 	<key>StandardErrorPath</key>
-	<string>/tmp/macpulse.err.log</string>
+	<string>~/Library/Logs/MacPulse/macpulse.err.log</string>
 	<key>StandardOutPath</key>
-	<string>/tmp/macpulse.out.log</string>
+	<string>~/Library/Logs/MacPulse/macpulse.out.log</string>
 </dict>
 </plist>

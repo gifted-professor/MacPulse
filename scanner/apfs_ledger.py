@@ -3,12 +3,55 @@
 
 from __future__ import annotations
 
+import sys
+sys.dont_write_bytecode = True
+
+import json
 import os
 import plistlib
 import re
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
+
+from native_helpers import helper_path
+
+
+def _native_probe(executable: str, *args: str) -> dict[str, Any]:
+    try:
+        proc = subprocess.run([executable, *args], capture_output=True, timeout=2.0, check=True)
+        doc = json.loads(proc.stdout)
+        if isinstance(doc, dict) and doc.get("ok") is True:
+            return doc
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return {}
+
+
+def _native_overview(executable: str) -> dict[str, Any]:
+    doc = _native_probe(executable)
+    container = doc.get("apfs_container")
+    if doc.get("root_system_vol_included") is not True or not isinstance(container, dict):
+        return {}
+    for field in ("ceiling_bytes", "free_bytes", "container_used_bytes", "data_consumed_bytes", "system_vm_bytes"):
+        if type(container.get(field)) is not int or container[field] < 0:
+            return {}
+    if not container["ceiling_bytes"] or container["free_bytes"] + container["container_used_bytes"] != container["ceiling_bytes"]:
+        return {}
+    volumes = container.get("volumes")
+    if not isinstance(volumes, list) or not volumes:
+        return {}
+    seen = set()
+    for v in volumes:
+        if (not isinstance(v, dict) or not isinstance(v.get("device"), str) or v["device"] in seen or
+                type(v.get("used_bytes")) is not int or v["used_bytes"] < 0):
+            return {}
+        seen.add(v["device"])
+        v["used_human"] = fmt_bytes(v["used_bytes"])
+    if not isinstance(doc.get("local_snapshots"), list) or not all(isinstance(s, str) for s in doc["local_snapshots"]):
+        return {}
+    return doc
 
 
 def fmt_bytes(n: int | float) -> str:
@@ -28,10 +71,10 @@ def _parse_mount_fs_types() -> dict[str, str]:
     """Map mount point -> filesystem type (apfs, exfat, msdos, smbfs, etc.)."""
     out: dict[str, str] = {}
     try:
-        p = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=3)
+        p = subprocess.run(["/sbin/mount"], capture_output=True, text=True, errors="replace", timeout=3)
         if p.returncode == 0:
             for line in p.stdout.splitlines():
-                m = re.match(r"^.+?\s+on\s+(.+?)\s+\(([^,)]+)", line)
+                m = re.match(r"^.+?\s+on\s+(.+)\s+\(([^,)]+)(?:,[^)]*)?\)\s*$", line)
                 if m:
                     out[m.group(1)] = m.group(2).lower()
     except Exception:
@@ -81,6 +124,7 @@ def _get_apfs_container_for_root() -> dict[str, Any] | None:
         sibling_vols: list[dict[str, Any]] = []
         data_consumed = 0
         system_vm_bytes = 0
+        preboot_bytes = 0
         for v in target_c.get("Volumes") or []:
             roles = list(v.get("Roles") or [])
             used = int(v.get("CapacityInUse") or v.get("CapacityConsumed") or 0)
@@ -90,6 +134,8 @@ def _get_apfs_container_for_root() -> dict[str, Any] | None:
                 data_consumed = used
             else:
                 system_vm_bytes += used
+            if "Preboot" in roles:
+                preboot_bytes += used
             sibling_vols.append(
                 {
                     "device": str(v.get("DeviceIdentifier") or ""),
@@ -108,6 +154,7 @@ def _get_apfs_container_for_root() -> dict[str, Any] | None:
             "container_used_bytes": container_used,
             "data_consumed_bytes": data_consumed,
             "system_vm_bytes": system_vm_bytes,
+            "preboot_bytes": preboot_bytes,
             "volumes": sibling_vols,
         }
     except Exception:
@@ -117,6 +164,19 @@ def _get_apfs_container_for_root() -> dict[str, Any] | None:
 def list_local_snapshots(mount_point: str = "/") -> list[str]:
     if mount_point != "/":
         return []
+    executable = helper_path("mp_apfs_ledger")
+    return _snapshot_names(_native_overview(executable) if executable else {})
+
+
+def _snapshot_names(doc: dict[str, Any]) -> list[str]:
+    snaps = list(doc.get("local_snapshots", []))
+    if doc.get("snapshots_complete") is True:
+        return snaps
+    snaps.extend(s for s in _tmutil_snapshots() if s not in snaps)
+    return snaps
+
+
+def _tmutil_snapshots() -> list[str]:
     snaps: list[str] = []
     try:
         p = subprocess.run(["/usr/bin/tmutil", "listlocalsnapshots", "/"], capture_output=True, text=True, timeout=4)
@@ -130,8 +190,9 @@ def list_local_snapshots(mount_point: str = "/") -> list[str]:
     return snaps
 
 
-def get_mounted_external_volumes(exclude_path: str = "") -> list[dict[str, Any]]:
-    fs_map = _parse_mount_fs_types()
+def get_mounted_external_volumes(exclude_path: str = "", *, fs_map=None) -> list[dict[str, Any]]:
+    if not isinstance(fs_map, dict):
+        fs_map = _parse_mount_fs_types()
     excl = os.path.abspath(exclude_path) if exclude_path else ""
     vols: list[dict[str, Any]] = []
     vol_root = Path("/Volumes")
@@ -150,7 +211,22 @@ def get_mounted_external_volumes(exclude_path: str = "") -> list[dict[str, Any]]
             continue
         try:
             vst = os.statvfs(ep)
-            if vst.f_flag & os.ST_RDONLY or not os.access(ep, os.W_OK):
+            if vst.f_flag & os.ST_RDONLY:
+                continue
+            writable_root = os.access(ep, os.W_OK)
+            if not writable_root:
+                # If the mount root is root:wheel 0775, still allow offloading when a user-owned
+                # writable MacPulse_Offload folder already exists inside the volume.
+                offload_dir = entry / "MacPulse_Offload"
+                try:
+                    ost = offload_dir.lstat()
+                    writable_root = (
+                        stat.S_ISDIR(ost.st_mode) and not offload_dir.is_symlink()
+                        and ost.st_uid == os.getuid() and os.access(offload_dir, os.W_OK | os.X_OK)
+                    )
+                except OSError:
+                    writable_root = False
+            if not writable_root:
                 continue
             total = vst.f_frsize * vst.f_blocks
             avail = vst.f_frsize * vst.f_bavail
@@ -175,22 +251,53 @@ def get_mounted_external_volumes(exclude_path: str = "") -> list[dict[str, Any]]
     return vols
 
 
-def get_volume_overview(volume_path: str) -> dict[str, Any]:
+def _probe_fda_granted() -> bool | None:
+    """Tri-state Full Disk Access probe: True if TCC.db opens, False on PermissionError, else None."""
+    try:
+        fd = os.open("/Library/Application Support/com.apple.TCC/TCC.db",
+                     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except PermissionError:
+        return False
+    except OSError:
+        return None
+    os.close(fd)
+    return True
+
+
+def get_volume_overview(volume_path: str, *, include_smb: bool = True) -> dict[str, Any]:
     vol = os.path.abspath(volume_path)
     st = os.statvfs(vol)
     total_bytes = st.f_frsize * st.f_blocks
     avail_bytes = st.f_frsize * st.f_bavail
     used_bytes = max(0, total_bytes - avail_bytes)
 
-    apfs = _get_apfs_container_for_root() if vol == "/" else None
+    executable = helper_path("mp_apfs_ledger")
+    native = _native_overview(executable) if executable else {}
+    apfs = None
+    snapshots = []
+    if vol == "/":
+        apfs = native.get("apfs_container") or _get_apfs_container_for_root()
+        snapshots = _snapshot_names(native)
     if apfs and apfs["ceiling_bytes"] > 0:
         total_bytes = apfs["ceiling_bytes"]
         avail_bytes = apfs["free_bytes"]
         used_bytes = apfs["container_used_bytes"]
 
     vol_name = "Macintosh HD" if vol == "/" else os.path.basename(vol.rstrip("/"))
-    snapshots = list_local_snapshots(vol)
-    other_volumes = get_mounted_external_volumes(exclude_path=vol)
+    other_volumes = get_mounted_external_volumes(exclude_path=vol, fs_map=native.get("local_mounts"))
+    # A stalled SMB server must not stall the metadata helper. Archive-only
+    # targets must never enter the existing local move or repair workflow.
+    smbfs_targets = []
+    if include_smb and native.get("smbfs_targets"):
+        targets = _native_probe(executable, "--smbfs-targets").get("smbfs_targets")
+        if isinstance(targets, list):
+            smbfs_targets = [t for t in targets if isinstance(t, dict) and t.get("fs_type") == "smbfs"
+                             and t.get("archive_only") is True and t.get("write_access_verified") is True
+                             and isinstance(t.get("path"), str) and t["path"] != vol]
+    purgeable = _native_probe(executable, "--purgeable", vol).get("purgeable_bytes") if executable else None
+    fda_granted = native.get("fda_granted")
+    if type(fda_granted) is not bool:
+        fda_granted = _probe_fda_granted()
 
     # The inventory already traverses ~/.Trash. Populate its size from
     # that pass, even if it does not make the visible top N.
@@ -208,6 +315,12 @@ def get_volume_overview(volume_path: str) -> dict[str, Any]:
         "trash_bytes": trash_bytes,
         "trash_human": fmt_bytes(trash_bytes),
         "local_snapshots": snapshots,
+        "snapshots_complete": native.get("snapshots_complete") if vol == "/" else None,
+        "msu_prepare_update_snapshots": [s for s in snapshots if "MSUPrepareUpdate" in s],
+        "preboot_bytes": (apfs or {}).get("preboot_bytes"),
+        "purgeable_bytes": purgeable if type(purgeable) is int and purgeable >= 0 else None,
+        "fda_granted": fda_granted,
+        "smbfs_targets": smbfs_targets,
         "apfs_container": apfs,
         "other_volumes": other_volumes,
     }
@@ -219,6 +332,8 @@ def build_closed_ledger(
     all_measured_bytes: int,
     long_tail_count: int,
     unreadable_count: int,
+    *,
+    drill_path: str | None = None,
 ) -> dict[str, Any]:
     """Keep measured bytes intact. Never present the remainder as measured snapshots."""
     total = max(0, int(volume["total_bytes"]))
@@ -239,6 +354,19 @@ def build_closed_ledger(
     overlap = max(0, file_bytes - data_budget)
     # Includes any unmeasured container metadata. Do not fold this into VM.
     snapshot_tcc_b = max(0, used - system_vm_b - min(file_bytes, data_budget))
+    if drill_path:
+        drill_name = os.path.basename(drill_path.rstrip("/")) or drill_path
+        unattr_label = "其他目录与未归因"
+        detail = (f"本次仅深入扫描 {drill_name}，此项主要为该目录之外的同卷占用、快照与元数据。"
+                  f"读取异常 {unreadable_count} 次")
+    else:
+        unattr_label = "未归因"
+        detail = (f"容量差额，含未扫描范围、共享块、元数据等。"
+                  f"发现快照 {len(volume.get('local_snapshots') or [])} 个，读取异常 {unreadable_count} 次")
+        if volume.get("fda_granted") is False:
+            detail += "，完全磁盘访问探测受限"
+        if volume.get("msu_prepare_update_snapshots"):
+            detail += "，含 MSUPrepareUpdate 系统更新快照"
 
     segments = [
         {
@@ -251,19 +379,19 @@ def build_closed_ledger(
         },
         {
             "key": "safe",
-            "label": "缓存候选",
+            "label": "更新包候选",
             "bytes": safe_b,
             "human": fmt_bytes(safe_b),
             "pct": round(safe_b * 100.0 / max(1, total), 1),
-            "detail": "纯缓存、旧更新包、可无损重建产物",
+            "detail": "已核对路径和占用的旧更新包，需确认是否保留",
         },
         {
             "key": "review",
-            "label": "待确认/外移",
+            "label": "待核实用途",
             "bytes": review_b,
             "human": fmt_bytes(review_b),
             "pct": round(review_b * 100.0 / max(1, total), 1),
-            "detail": "桌面大录屏、历史工程与可外移素材",
+            "detail": "用途或工程引用待确认，默认保留原路径",
         },
         {
             "key": "protected",
@@ -271,7 +399,7 @@ def build_closed_ledger(
             "bytes": prot_b,
             "human": fmt_bytes(prot_b),
             "pct": round(prot_b * 100.0 / max(1, total), 1),
-            "detail": "受 LaunchAgent/软链/配置护栏保护的核心应用与数据",
+            "detail": "启动项、软链、运行环境、应用状态或检查未完成的项目",
         },
         {
             "key": "long_tail",
@@ -283,11 +411,11 @@ def build_closed_ledger(
         },
         {
             "key": "snapshot_tcc",
-            "label": "未归因",
+            "label": unattr_label,
             "bytes": snapshot_tcc_b,
             "human": fmt_bytes(snapshot_tcc_b),
             "pct": round(snapshot_tcc_b * 100.0 / max(1, total), 1),
-            "detail": f"容量差额，含未扫描范围、共享块、元数据等。发现快照 {len(volume.get('local_snapshots') or [])} 个，读取异常 {unreadable_count} 次",
+            "detail": detail,
         },
         {
             "key": "free",
@@ -303,6 +431,8 @@ def build_closed_ledger(
     closure_error = abs(total - sum_all)
 
     return {
+        "scope": "drill" if drill_path else "volume",
+        "drill_path": drill_path,
         "total_bytes": total,
         "total_human": fmt_bytes(total),
         "used_bytes": max(0, total - free),
@@ -316,6 +446,11 @@ def build_closed_ledger(
         "overlap_human": fmt_bytes(overlap),
         "closure_error_bytes": closure_error,
         "closure_error_human": fmt_bytes(closure_error),
+        "purgeable_bytes": volume.get("purgeable_bytes"),
+        "fda_granted": volume.get("fda_granted"),
+        "smbfs_targets": volume.get("smbfs_targets", []),
+        "preboot_bytes": volume.get("preboot_bytes"),
+        "msu_prepare_update_snapshots": volume.get("msu_prepare_update_snapshots", []),
         "segments": segments,
     }
 

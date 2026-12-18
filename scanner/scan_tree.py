@@ -1,6 +1,9 @@
 """Single pass disk inventory. Only per-scan data crosses the worker boundary."""
 from __future__ import annotations
 
+import sys
+sys.dont_write_bytecode = True
+
 import concurrent.futures as futures
 import heapq
 import multiprocessing
@@ -28,6 +31,8 @@ def is_clone(name: str) -> bool:
 
 
 def _age(now: float, modified: float) -> int:
+    if modified <= 0:
+        return 0
     return max(0, int((now - modified) / 86400))
 
 
@@ -54,7 +59,7 @@ def measure(path: str, devices: set[int], deadline: float,
         result.update(physical_bytes=st0.st_blocks * 512, file_count=1,
                       newest_age_days=_age(now, st0.st_mtime), oldest_age_days=_age(now, st0.st_mtime))
         if st0.st_nlink > 1:
-            result["_links"] = {(st0.st_dev, st0.st_ino): result["physical_bytes"]}
+            result["_links"] = {(st0.st_dev, st0.st_ino): (result["physical_bytes"], None)}
         return result
 
     ext_bytes: dict[str, int] = defaultdict(int)
@@ -62,73 +67,83 @@ def measure(path: str, devices: set[int], deadline: float,
     links = {}
     children = []
     total = files = dirs = hits = steps = 0
-    earliest, latest = float("inf"), float("-inf")
+    earliest = latest = 0
     base = len(path.rstrip("/")) + 1
+    is_dir_fn = stat.S_ISDIR
+    is_reg_fn = stat.S_ISREG
+    monotonic_fn = time.monotonic
+    scandir_fn = os.scandir
+    splitext_fn = os.path.splitext
+    st0_dev = st0.st_dev
+    single_dev = next(iter(devices)) if len(devices) == 1 else (st0_dev if not devices else None)
 
     def entries(folder):
         nonlocal steps
-        if time.monotonic() >= deadline:
+        if monotonic_fn() >= deadline:
             raise _Deadline
         try:
-            with os.scandir(folder) as it:
+            with scandir_fn(folder) as it:
                 for entry in it:
                     steps += 1
-                    if steps % 256 == 0 and time.monotonic() >= deadline:
+                    if (steps & 255) == 0 and monotonic_fn() >= deadline:
                         raise _Deadline
+                    name = entry.name
+                    if is_clone(name) and entry.is_dir(follow_symlinks=False):
+                        result["skipped_clones"] += 1
+                        continue
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         result["errors"] += 1
                         continue
-                    if st.st_dev != st0.st_dev:
+                    if (st.st_dev != single_dev) if single_dev is not None else (st.st_dev not in devices):
                         result["skipped_mounts"] += 1
-                    elif stat.S_ISDIR(st.st_mode) and is_clone(entry.name):
-                        result["skipped_clones"] += 1
-                    else:
-                        yield entry, st
+                        continue
+                    mode = st.st_mode
+                    if is_dir_fn(mode):
+                        yield entry, st, True
+                    elif is_reg_fn(mode):
+                        yield entry, st, False
         except OSError:
             result["errors"] += 1
 
     def descendants(root):
         stack = [root]
         while stack:
-            for e, st in entries(stack.pop()):
-                if stat.S_ISDIR(st.st_mode):
+            for e, st, is_sub_dir in entries(stack.pop()):
+                if is_sub_dir:
                     stack.append(e.path)
-                yield e, st
+                yield e, st, is_sub_dir
 
     try:
-        for child, first in entries(path):
-            child_dir = stat.S_ISDIR(first.st_mode)
+        for child, first, child_dir in entries(path):
             if child_dir:
                 dirs += 1
             before_bytes, before_files = total, files
-            newest = float("-inf")
+            newest = 0
             top = []
-            rows = descendants(child.path) if child_dir else ((child, first),)
-            for entry, st in rows:
-                if stat.S_ISDIR(st.st_mode):
+            rows = descendants(child.path) if child_dir else ((child, first, False),)
+            for entry, st, row_is_dir in rows:
+                if row_is_dir:
                     dirs += 1
                     continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                files += 1
                 size = st.st_blocks * 512
                 if st.st_nlink > 1:
                     key = st.st_dev, st.st_ino
                     if key in links:
                         continue
-                    links[key] = size
+                    links[key] = size, child.path
+                files += 1
                 total += size
                 mt = st.st_mtime
                 if mt > newest:
                     newest = mt
                 if mt > latest:
                     latest = mt
-                if mt < earliest:
+                if mt > 0 and (not earliest or mt < earliest):
                     earliest = mt
                 if size >= 1024:
-                    ext = os.path.splitext(entry.name)[1].lower()
+                    ext = splitext_fn(entry.name)[1].lower()
                     ext_bytes[ext if ext and len(ext) <= 12 else "(无后缀)"] += size
                 if size >= 5_000_000:
                     item = (size, entry.path[base:], mt)
@@ -143,9 +158,7 @@ def measure(path: str, devices: set[int], deadline: float,
                         heapq.heapreplace(top, sub_file)
 
             subtotal = total - before_bytes
-            if subtotal < probe_min or child.name in (".DS_Store", ".localized") or not (
-                child_dir or stat.S_ISREG(first.st_mode)
-            ):
+            if subtotal < probe_min or child.name in (".DS_Store", ".localized"):
                 continue
             hits += 1
             if not probe_limit or (len(children) >= probe_limit and (subtotal, child.name) <= children[0][:2]):
@@ -153,7 +166,7 @@ def measure(path: str, devices: set[int], deadline: float,
             rec = {"name": child.name, "path": child.path, "identity": file_identity(first),
                    "physical_bytes": subtotal, "size_human": fmt_bytes(subtotal),
                    "file_count": files - before_files, "is_dir": child_dir,
-                   "newest_age_days": _age(now, first.st_mtime if newest == float("-inf") else newest),
+                   "newest_age_days": _age(now, first.st_mtime if files == before_files else newest),
                    "top_files": [f"{n} ({fmt_bytes(b)})" for b, n in sorted(top, reverse=True)]}
             item = (subtotal, child.name, rec)
             if len(children) < probe_limit:
@@ -204,6 +217,7 @@ def _chunks(paths, devices, deadline, workers, coverage):
     pending = {}
     pool = None
     offset = 0
+    interrupted = False
     try:
         # Use threads for a threaded embedding, avoiding fork and mismatched
         # monotonic time origins on older Python/macOS spawn workers.
@@ -233,9 +247,20 @@ def _chunks(paths, devices, deadline, workers, coverage):
             task.cancel()
             yield _measure_chunk(chunk, devices, deadline)
         yield from _chunks(paths[offset:], devices, deadline, 1, coverage)
+    except BaseException:
+        interrupted = True
+        raise
     finally:
         if pool:
-            pool.shutdown(wait=True, cancel_futures=True)
+            if interrupted:
+                for proc in (getattr(pool, "_processes", None) or {}).values():
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                pool.shutdown(wait=False, cancel_futures=True)
+            else:
+                pool.shutdown(wait=True, cancel_futures=True)
 
 
 def inventory(paths, devices, deadline, limit, min_bytes, progress, workers=None):
@@ -290,12 +315,21 @@ def inventory(paths, devices, deadline, limit, min_bytes, progress, workers=None
     for row in sorted(linked, key=lambda r: r["path"]):
         links = row.pop("_links")
         row["shared_links"] = len(links)
-        for key, size in links.items():
+        children = {ch["path"]: ch for ch in row.get("_children", ())}
+        for key, (size, child_path) in links.items():
             if key in seen:
                 row["physical_bytes"] -= size
+                row["file_count"] -= 1
+                child = children.get(child_path)
+                if child:
+                    child["physical_bytes"] -= size
+                    child["file_count"] -= 1
+                    child["size_human"] = fmt_bytes(child["physical_bytes"])
                 counts["duplicate_link_bytes"] += size
             else:
                 seen.add(key)
+        if children:
+            row["_children"].sort(key=lambda ch: ch["physical_bytes"], reverse=True)
         retain(row)
     counts["not_started"] = len(paths) - counts["attempted"]
     counts["partial"] = counts["completed"] != counts["candidates"]

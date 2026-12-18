@@ -1,14 +1,24 @@
 """Transfer verification. No file operations here modify source or destination."""
 from __future__ import annotations
 
+import sys
+sys.dont_write_bytecode = True
+
+import fcntl
 import hashlib
 import os
 import stat
+import unicodedata
 from pathlib import Path
 from typing import NamedTuple
 
+_NOFOLLOW = getattr(os, "O_NOFOLLOW_ANY", 0x20000000)  # Darwin <sys/fcntl.h>
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)  # Darwin <sys/fcntl.h>
+
 
 class Entry(NamedTuple):
+    """Keyed by the NFC path, the one spelling both volumes agree on. raw_rel is the name as this
+    volume stores it, and the only one that opens the file where lookups are byte exact."""
     kind: str
     size: int
     link: str
@@ -16,6 +26,7 @@ class Entry(NamedTuple):
     inode: int
     mtime: int
     ctime: int
+    raw_rel: str
 
 
 def manifest(root: Path) -> dict[str, Entry]:
@@ -27,6 +38,9 @@ def manifest(root: Path) -> dict[str, Entry]:
     def add(rel, path, st):
         if st.st_dev != initial.st_dev:
             raise ValueError(f"目录内有其他挂载卷，已停止：{rel}")
+        key = unicodedata.normalize("NFC", rel)
+        if key in out:
+            raise ValueError(f"目录内存在重名或 Unicode 归一化冲突：{rel}")
         link, size = "", 0
         if stat.S_ISDIR(st.st_mode):
             kind = "dir"
@@ -39,7 +53,7 @@ def manifest(root: Path) -> dict[str, Entry]:
             kind, link = "link", os.readlink(path)
         else:
             raise ValueError(f"无法完整验证该类型的文件：{rel or root.name}")
-        out[rel] = Entry(kind, size, link, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+        out[key] = Entry(kind, size, link, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, rel)
 
     add("", os.fspath(root), initial)
     while pending:
@@ -51,15 +65,32 @@ def manifest(root: Path) -> dict[str, Entry]:
     return out
 
 
-def sha256(path: str, buffer: bytearray) -> str:
+def sha256(path: str, buffer: bytearray, expected: Entry | tuple[int, int, int, int] | None = None) -> str:
     h = hashlib.sha256()
     view = memoryview(buffer)
-    with open(path, "rb", buffering=0) as f:
-        while True:
-            n = f.readinto(buffer)
-            if not n:
-                break
-            h.update(view[:n])
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"校验目标不是普通文件：{path}")
+        if expected is not None:
+            exp = (expected.device, expected.inode, expected.size, expected.mtime) if isinstance(expected, Entry) else expected
+            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != exp:
+                raise ValueError(f"校验期间文件身份发生变化：{path}")
+        try:
+            fcntl.fcntl(fd, _F_NOCACHE, 1)
+        except OSError:
+            pass
+        with os.fdopen(fd, "rb", buffering=0) as f:
+            fd = -1
+            while True:
+                n = f.readinto(buffer)
+                if not n:
+                    break
+                h.update(view[:n])
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return h.hexdigest()
 
 
@@ -76,13 +107,16 @@ def verify(source: Path, destination: Path, before: dict[str, Entry], progress, 
     checked = done = previous = 0
     inventory_hash = hashlib.sha256()
     examples = []
-    src, dst = os.fspath(source), os.fspath(destination)
+
+    def located(root, e):
+        return os.path.join(root, e.raw_rel) if e.raw_rel else os.fspath(root)
+
     for rel in sorted(before):
         entry = before[rel]
         digest = ""
         if entry.kind == "file":
-            digest = sha256(os.path.join(src, rel) if rel else src, buffer)
-            if digest != sha256(os.path.join(dst, rel) if rel else dst, buffer):
+            digest = sha256(located(source, entry), buffer, expected=entry)
+            if digest != sha256(located(destination, copied[rel]), buffer, expected=copied[rel]):
                 raise ValueError(f"SHA-256 校验不一致：{rel or source.name}")
             checked += 1
             if len(examples) < 3:

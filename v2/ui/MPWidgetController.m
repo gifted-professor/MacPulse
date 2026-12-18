@@ -19,12 +19,13 @@
 
 static const CGFloat kMPInitialHeight = 390.0;
 static const CGFloat kMPMinHeight = 110.0;
-static const CGFloat kMPMaxHeight = 820.0;
+static const NSTimeInterval kMPHiddenLifetime = 5.0;
+static const NSTimeInterval kMPPositionDelay = 0.250;
 static const CGFloat kMPDefaultMargin = 18.0;
 static const CGFloat kMPEdgeInset = 6.0;
 
 @interface MPWidgetController ()
-@property (nonatomic, readwrite) MPDashboardView *dashboardView;
+@property (nonatomic, readwrite, nullable) MPDashboardView *dashboardView;
 @property (nonatomic, readwrite) BOOL isActuallyVisible;
 @end
 
@@ -32,8 +33,16 @@ static const CGFloat kMPEdgeInset = 6.0;
     MPWidgetPanel *_panel;
     MPSettings *_settings;
     CGFloat _currentHeight;
-    BOOL _isRestoringOrResizing;
+    NSInteger _resizeGuardDepth;
     NSUInteger _resizeGeneration;
+    NSUInteger _panelGeneration;
+    void (^_toggleWidget)(void);
+    void (^_quit)(void);
+    NSTimer *_hiddenTimer;
+    NSTimer *_positionTimer;
+    BOOL _resetOnNextShow;
+    CGFloat _anchorTopY;        /* where the user wants the top edge, saved as is */
+    CGFloat _placedTopY;        /* where the last resize put it */
 
     /* Last applied settings, so change notifications are idempotent. */
     MPPlacementMode _appliedPlacement;
@@ -46,74 +55,90 @@ static const CGFloat kMPEdgeInset = 6.0;
                           onQuit:(void (^)(void))onQuit {
     if ((self = [super init])) {
         _settings = settings;
-        _currentHeight = kMPInitialHeight;
-
-        NSRect initialRect = NSMakeRect(0, 0, MPDashboardWidgetWidth, kMPInitialHeight);
-        _panel = [[MPWidgetPanel alloc] initWithContentRect:initialRect
-                                                  styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                                    backing:NSBackingStoreBuffered
-                                                      defer:NO];
-        _panel.opaque = NO;
-        _panel.backgroundColor = [NSColor clearColor];
-        _panel.hasShadow = YES;
-        _panel.movableByWindowBackground = YES;
-        _panel.hidesOnDeactivate = NO;
-        _panel.animationBehavior = NSWindowAnimationBehaviorUtilityWindow;
-        _panel.releasedWhenClosed = NO;
-
-        MPDashboardView *dashboard = [[MPDashboardView alloc] initWithHostMode:MPDashboardHostModeDesktopWidget
-                                                                      settings:settings];
-        CGFloat initH = ceil(MAX(kMPMinHeight, MIN(dashboard.idealHeight, kMPMaxHeight)));
-        if (initH >= kMPMinHeight) {
-            _currentHeight = initH;
-            initialRect.size.height = initH;
-            [_panel setContentSize:initialRect.size];
-        }
-        dashboard.translatesAutoresizingMaskIntoConstraints = YES;
-        dashboard.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        dashboard.frame = NSMakeRect(0, 0, initialRect.size.width, initialRect.size.height);
-
-        __weak MPWidgetController *weakSelf = self;
-        dashboard.onHeightChange = ^(CGFloat newHeight) {
-            [weakSelf updateHeightTo:newHeight animated:YES];
-        };
-        dashboard.onResetPosition = ^{
-            [weakSelf resetToDefaultPositionAnimated:YES];
-        };
-        dashboard.onToggleDesktopWidget = onToggleDesktopWidget;
-        dashboard.onQuit = onQuit;
-        _dashboardView = dashboard;
-
-        _panel.contentView = dashboard;
-        _panel.delegate = self;
-
-        [self applyPlacementMode:settings.placementMode];
-        [self restoreOrPlaceDefault];
-        _appliedWidgetVisible = settings.widgetVisible;
-
-        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-        [nc addObserver:self
-               selector:@selector(handleScreenParametersChanged:)
-                   name:NSApplicationDidChangeScreenParametersNotification
-                 object:nil];
-        [nc addObserver:self
-               selector:@selector(handleOcclusionChanged:)
-                   name:NSWindowDidChangeOcclusionStateNotification
-                 object:_panel];
-        [nc addObserver:self
-               selector:@selector(handleSettingsChanged:)
-                   name:MPSettingsDidChangeNotification
-                 object:settings];
+        _toggleWidget = [onToggleDesktopWidget copy];
+        _quit = [onQuit copy];
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(handleScreenParametersChanged:)
+                   name:NSApplicationDidChangeScreenParametersNotification object:nil];
+        [nc addObserver:self selector:@selector(handleSettingsChanged:)
+                   name:MPSettingsDidChangeNotification object:settings];
     }
     return self;
 }
 
 - (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self flushPendingPosition];
+    [_hiddenTimer invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     _panel.delegate = nil;
 }
 
 #pragma mark - Visibility
+
+- (void)createPanel {
+    ++_panelGeneration;
+    _resizeGuardDepth = 0;
+    NSRect frame = NSMakeRect(0, 0, MPDashboardWidgetWidth, kMPInitialHeight);
+    _panel = [[MPWidgetPanel alloc] initWithContentRect:frame
+                                              styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                backing:NSBackingStoreBuffered
+                                                  defer:YES];
+    _panel.opaque = NO;
+    _panel.backgroundColor = NSColor.clearColor;
+    _panel.hasShadow = YES;
+    _panel.movableByWindowBackground = YES;
+    _panel.hidesOnDeactivate = NO;
+    _panel.animationBehavior = NSWindowAnimationBehaviorUtilityWindow;
+    _panel.releasedWhenClosed = NO;
+
+    MPDashboardView *dashboard = [[MPDashboardView alloc] initWithHostMode:MPDashboardHostModeDesktopWidget
+                                                                  settings:_settings];
+    _dashboardView = dashboard;
+    __weak MPWidgetController *weakSelf = self;
+    dashboard.onResetPosition = ^{ [weakSelf resetToDefaultPositionAnimated:YES]; };
+    dashboard.onToggleDesktopWidget = _toggleWidget;
+    dashboard.onQuit = _quit;
+    /* Rehydrate while hidden. Compute the initial frame from the restored
+       content before installing the delegate, so no saved position is lost. */
+    if (_onDashboardCreated) _onDashboardCreated(dashboard);
+    _currentHeight = dashboard.idealHeight;
+    frame.size.height = _currentHeight;
+    [_panel setContentSize:frame.size];
+    dashboard.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    dashboard.frame = frame;
+    _panel.contentView = dashboard;
+    if (_resetOnNextShow) {
+        _resetOnNextShow = NO;
+        [self resetToDefaultPositionAnimated:NO];
+    } else {
+        [self restoreOrPlaceDefault];
+    }
+    dashboard.onHeightChange = ^(CGFloat newHeight) {
+        [weakSelf updateHeightTo:newHeight animated:YES];
+    };
+    _panel.delegate = self;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleOcclusionChanged:)
+                                             name:NSWindowDidChangeOcclusionStateNotification object:_panel];
+    [dashboard fitToScreen:[self bestScreenForRect:_panel.frame]];
+    [self updateHeightTo:dashboard.idealHeight animated:NO];
+}
+
+- (void)discardHiddenPanel {
+    if (!_panel || _settings.widgetVisible) return;
+    [self flushPendingPosition];
+    [NSNotificationCenter.defaultCenter removeObserver:self
+        name:NSWindowDidChangeOcclusionStateNotification object:_panel];
+    _panel.delegate = nil;
+    ++_panelGeneration;
+    ++_resizeGeneration;
+    _resizeGuardDepth = 0;
+    _hasAppliedPlacement = NO;
+    _dashboardView.onHeightChange = nil;
+    _panel.contentView = nil;
+    _dashboardView = nil;
+    [_panel close];
+    _panel = nil;
+}
 
 - (void)showIfEnabled {
     [self setVisible:_settings.widgetVisible];
@@ -122,22 +147,32 @@ static const CGFloat kMPEdgeInset = 6.0;
 - (void)setVisible:(BOOL)visible {
     _appliedWidgetVisible = visible;
     if (visible) {
-        [self applyPlacementMode:_settings.placementMode];
+        [_hiddenTimer invalidate];
+        _hiddenTimer = nil;
+        if (!_panel) [self createPanel];
         [self ensureOnScreen];
-        [_panel orderFrontRegardless];
-    } else {
+        [self applyPlacementMode:_settings.placementMode];
+    } else if (_panel) {
+        [self flushPendingPosition];
         [_panel orderOut:nil];
+        /* Occlusion never starts a timer. A quick reveal cancels it. */
+        if (!_settings.widgetVisible && !_hiddenTimer) {
+            __weak MPWidgetController *weakSelf = self;
+            _hiddenTimer = [NSTimer timerWithTimeInterval:kMPHiddenLifetime repeats:NO block:^(NSTimer *timer) {
+                MPWidgetController *s = weakSelf;
+                if (!s || s->_hiddenTimer != timer) return;
+                s->_hiddenTimer = nil;
+                [s discardHiddenPanel];
+            }];
+            [NSRunLoop.mainRunLoop addTimer:_hiddenTimer forMode:NSRunLoopCommonModes];
+        }
     }
     [self recomputeVisibility];
 }
 
 - (void)bringToAttention {
-    _settings.widgetVisible = YES; /* may re-enter via notification; idempotent */
-    _appliedWidgetVisible = YES;
-    [self applyPlacementMode:_settings.placementMode];
-    [self ensureOnScreen];
-    [_panel orderFrontRegardless];
-    [self recomputeVisibility];
+    if (!_settings.widgetVisible) _settings.widgetVisible = YES;
+    else [self setVisible:YES];
 }
 
 - (void)recomputeVisibility {
@@ -154,7 +189,7 @@ static const CGFloat kMPEdgeInset = 6.0;
 #pragma mark - Settings
 
 - (void)handleSettingsChanged:(NSNotification *)note {
-    if (_settings.placementMode != _appliedPlacement || !_hasAppliedPlacement) {
+    if (_panel && (_settings.placementMode != _appliedPlacement || !_hasAppliedPlacement)) {
         [self applyPlacementMode:_settings.placementMode];
     }
     if (_settings.widgetVisible != _appliedWidgetVisible) {
@@ -179,10 +214,12 @@ static const CGFloat kMPEdgeInset = 6.0;
                                     NSWindowCollectionBehaviorFullScreenAuxiliary |
                                     NSWindowCollectionBehaviorIgnoresCycle;
     }
-    if (_settings.widgetVisible) {
-        [_panel orderFrontRegardless];
-    }
+    if (_settings.widgetVisible) [self orderPanelFront];
     [self recomputeVisibility];
+}
+
+- (void)orderPanelFront {
+    [_panel orderFrontRegardless];
 }
 
 #pragma mark - Geometry
@@ -217,12 +254,14 @@ static const CGFloat kMPEdgeInset = 6.0;
 }
 
 - (void)updateHeightTo:(CGFloat)newHeight animated:(BOOL)animated {
-    CGFloat clamped = ceil(MAX(kMPMinHeight, MIN(newHeight, kMPMaxHeight)));
-    if (fabs(clamped - _currentHeight) <= 1.0) return;
+    if (!_panel) return;
+    CGFloat clamped = ceil(MAX(kMPMinHeight, newHeight));
+    if (clamped == _currentHeight) return;
 
     NSRect old = _panel.frame;
-    CGFloat topY = NSMaxY(old); /* anchor: top edge stays put */
-    CGFloat newY = topY - clamped;
+    /* The anchor stays put. A tall drawer near the bottom of the screen pushes the
+     * window up, and it returns to the anchor once there is room again. */
+    CGFloat newY = _anchorTopY - clamped;
 
     NSScreen *screen = [self bestScreenForRect:old];
     if (screen) {
@@ -231,11 +270,14 @@ static const CGFloat kMPEdgeInset = 6.0;
     }
 
     NSRect target = NSMakeRect(old.origin.x, newY, MPDashboardWidgetWidth, clamped);
+    target = [self clampedFrame:target toScreen:screen];
     _currentHeight = clamped;
-    _isRestoringOrResizing = YES;
+    _placedTopY = NSMaxY(target);
+    ++_resizeGuardDepth;
     NSUInteger generation = ++_resizeGeneration;
+    NSUInteger panelGen = _panelGeneration;
 
-    BOOL shouldAnimate = animated && _isActuallyVisible;
+    BOOL shouldAnimate = animated && _isActuallyVisible && !MPDashboardView.reduceMotion();
     if (shouldAnimate) {
         __weak MPWidgetController *weakSelf = self;
         MPWidgetPanel *panel = _panel;
@@ -244,21 +286,25 @@ static const CGFloat kMPEdgeInset = 6.0;
             ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
             [panel.animator setFrame:target display:YES];
         } completionHandler:^{
-            [weakSelf finishResizeGeneration:generation];
+            [weakSelf finishResizeGeneration:generation panelGeneration:panelGen];
         }];
     } else {
         [_panel setFrame:target display:YES];
-        [self finishResizeGeneration:generation];
+        [self finishResizeGeneration:generation panelGeneration:panelGen];
     }
 }
 
-- (void)finishResizeGeneration:(NSUInteger)generation {
+- (void)finishResizeGeneration:(NSUInteger)generation panelGeneration:(NSUInteger)panelGen {
+    if (panelGen != _panelGeneration) return; /* panel was discarded */
+    if (_resizeGuardDepth > 0) --_resizeGuardDepth;
     if (generation != _resizeGeneration) return; /* a newer resize is in flight */
-    _isRestoringOrResizing = NO;
+    /* Dragged during the animation, when windowDidMove: is not listened to. */
+    if (fabs(NSMaxY(_panel.frame) - _placedTopY) > 1) _anchorTopY = NSMaxY(_panel.frame);
     [self saveCurrentPosition];
 }
 
 - (void)resetToDefaultPositionAnimated:(BOOL)animate {
+    if (!_panel) { _resetOnNextShow = YES; return; }
     NSScreen *screen = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
     if (!screen) return;
     NSRect v = screen.visibleFrame;
@@ -267,9 +313,10 @@ static const CGFloat kMPEdgeInset = 6.0;
     NSRect target = NSMakeRect(x, topY - _currentHeight, MPDashboardWidgetWidth, _currentHeight);
     target = [self clampedFrame:target toScreen:screen];
 
-    _isRestoringOrResizing = YES;
-    [_panel setFrame:target display:YES animate:(animate && _isActuallyVisible)];
-    _isRestoringOrResizing = NO;
+    ++_resizeGuardDepth;
+    [_panel setFrame:target display:YES animate:(animate && _isActuallyVisible && !MPDashboardView.reduceMotion())];
+    if (_resizeGuardDepth > 0) --_resizeGuardDepth;
+    _anchorTopY = _placedTopY = NSMaxY(target);
     [self saveCurrentPosition];
 }
 
@@ -277,9 +324,10 @@ static const CGFloat kMPEdgeInset = 6.0;
     if ([_settings hasSavedPosition]) {
         CGFloat x = [_settings savedPosX];
         CGFloat topY = [_settings savedPosTopY];
-        _isRestoringOrResizing = YES;
+        _anchorTopY = topY;
+        ++_resizeGuardDepth;
         [_panel setFrame:NSMakeRect(x, topY - _currentHeight, MPDashboardWidgetWidth, _currentHeight) display:NO];
-        _isRestoringOrResizing = NO;
+        if (_resizeGuardDepth > 0) --_resizeGuardDepth;
         [self ensureOnScreen];
     } else {
         [self resetToDefaultPositionAnimated:NO];
@@ -290,6 +338,7 @@ static const CGFloat kMPEdgeInset = 6.0;
     NSArray<NSScreen *> *screens = [NSScreen screens];
     if (screens.count == 0) return;
 
+    ++_resizeGuardDepth;
     NSRect frame = _panel.frame;
     NSRect probe = NSInsetRect(frame, 24, 24);
     BOOL intersectsAny = NO;
@@ -298,31 +347,56 @@ static const CGFloat kMPEdgeInset = 6.0;
     }
     if (!intersectsAny) {
         [self resetToDefaultPositionAnimated:NO];
+        if (_resizeGuardDepth > 0) --_resizeGuardDepth;
         return;
     }
 
-    NSRect clamped = [self clampedFrame:frame toScreen:[self bestScreenForRect:frame]];
-    if (fabs(clamped.origin.x - frame.origin.x) > 1 || fabs(clamped.origin.y - frame.origin.y) > 1) {
-        _isRestoringOrResizing = YES;
-        [_panel setFrameOrigin:clamped.origin];
-        _isRestoringOrResizing = NO;
-        [self saveCurrentPosition];
-    }
+    NSScreen *screen = [self bestScreenForRect:frame];
+    /* Only an anchor outside the screen is given up. One that merely leaves too
+     * little room below it keeps its place in the settings. */
+    NSRect visible = screen.visibleFrame;
+    CGFloat anchor = MIN(MAX(_anchorTopY, NSMinY(visible) + kMPEdgeInset + kMPMinHeight), NSMaxY(visible) - kMPEdgeInset);
+    if (fabs(anchor - _anchorTopY) <= 1) anchor = _anchorTopY;
+    frame.origin.y = anchor - frame.size.height;
+    NSRect clamped = [self clampedFrame:frame toScreen:screen];
+    BOOL moved = fabs(clamped.origin.x - NSMinX(_panel.frame)) > 1 || anchor != _anchorTopY;
+    if (moved || fabs(clamped.origin.y - NSMinY(_panel.frame)) > 1) [_panel setFrameOrigin:clamped.origin];
+    _anchorTopY = anchor;
+    _placedTopY = NSMaxY(_panel.frame);
+    if (moved) [self saveCurrentPosition];
+    if (_resizeGuardDepth > 0) --_resizeGuardDepth;
 }
 
 - (void)saveCurrentPosition {
-    NSRect f = _panel.frame;
-    [_settings savePositionX:f.origin.x topY:NSMaxY(f)];
+    [_positionTimer invalidate];
+    _positionTimer = nil;
+    if (!_panel) return;
+    [_settings savePositionX:NSMinX(_panel.frame) topY:_anchorTopY];
 }
 
 #pragma mark - NSWindowDelegate & notifications
 
 - (void)windowDidMove:(NSNotification *)notification {
-    if (_isRestoringOrResizing) return;
-    [self saveCurrentPosition];
+    if (_resizeGuardDepth > 0 || notification.object != _panel || !_settings.widgetVisible) return;
+    _anchorTopY = NSMaxY(_panel.frame);
+    if (_positionTimer) {
+        _positionTimer.fireDate = [NSDate dateWithTimeIntervalSinceNow:kMPPositionDelay];
+        return;
+    }
+    __weak MPWidgetController *weakSelf = self;
+    _positionTimer = [NSTimer timerWithTimeInterval:kMPPositionDelay repeats:NO block:^(NSTimer *timer) {
+        [weakSelf flushPendingPosition];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:_positionTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)flushPendingPosition {
+    if (_positionTimer) [self saveCurrentPosition];
 }
 
 - (void)handleScreenParametersChanged:(NSNotification *)note {
+    if (!_panel) return;
+    [_dashboardView fitToScreen:[self bestScreenForRect:_panel.frame]];
     [self ensureOnScreen];
     [self recomputeVisibility];
 }

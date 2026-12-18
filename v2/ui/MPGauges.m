@@ -1,4 +1,5 @@
 #import "MPGauges.h"
+#import "MPDashboardView.h"     /* theme and motion, for MPGlassIconButton */
 #import <CoreText/CoreText.h>
 #include <math.h>
 #include <string.h>
@@ -7,7 +8,35 @@
 /* Shared helpers                                                              */
 /* ========================================================================== */
 
-static const CGFloat kMPLayerScale = 2.0;
+static CGFloat MPViewScale(NSView *view) {
+    return view.window.backingScaleFactor ?: NSScreen.mainScreen.backingScaleFactor ?: 1.0;
+}
+
+static void MPSetLayerScale(CALayer *layer, CGFloat scale) {
+    if (!layer || layer.delegate) return;
+    if (layer.contentsScale != scale) layer.contentsScale = scale;
+    if (layer.mask) MPSetLayerScale(layer.mask, scale);
+    for (CALayer *child in layer.sublayers) MPSetLayerScale(child, scale);
+}
+
+void MPUpdateDrawingScale(NSView *view) {
+    CGFloat scale = MPViewScale(view);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer *layer in view.layer.sublayers) MPSetLayerScale(layer, scale);
+    [CATransaction commit];
+}
+
+@implementation MPGaugeView
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.window) MPUpdateDrawingScale(self);
+}
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    MPUpdateDrawingScale(self);
+}
+@end
 
 static inline double mp_clampd(double v, double lo, double hi) {
     if (!(v >= lo)) return lo; /* NaN -> lo */
@@ -22,15 +51,24 @@ static CGColorRef mp_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a].CGColor;
 }
 
-/* Rounded + monospaced-digit system font (falls back to plain monospaced digits). */
+/* Rounded + monospaced-digit system font (cached by size/weight). */
 static NSFont *mp_rounded_mono_font(CGFloat size, NSFontWeight weight) {
+    typedef struct { CGFloat size; NSFontWeight weight; NSFont * __unsafe_unretained font; } mp_rfont_t;
+    static mp_rfont_t sCache[16];
+    static int sCount = 0;
+    static NSMutableArray<NSFont *> *sRetain = nil;
+    for (int i = 0; i < sCount; i++) {
+        if (sCache[i].size == size && sCache[i].weight == weight) return sCache[i].font;
+    }
     NSFont *base = [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
     NSFontDescriptor *rounded = [base.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
-    if (rounded) {
-        NSFont *f = [NSFont fontWithDescriptor:rounded size:size];
-        if (f) return f;
+    NSFont *f = (rounded ? [NSFont fontWithDescriptor:rounded size:size] : nil) ?: base;
+    if (f && sCount < 16) {
+        if (!sRetain) sRetain = [NSMutableArray arrayWithCapacity:16];
+        [sRetain addObject:f];
+        sCache[sCount++] = (mp_rfont_t){ size, weight, f };
     }
-    return base;
+    return f;
 }
 
 static CGFloat mp_line_height(NSFont *font) {
@@ -169,7 +207,7 @@ static const CGFloat kArcLineWidth = 6.5;
     _trackLayer.strokeColor = mp_white(0.10);
     _trackLayer.lineWidth = kArcLineWidth;
     _trackLayer.lineCap = kCALineCapRound;
-    _trackLayer.contentsScale = kMPLayerScale;
+    _trackLayer.contentsScale = MPViewScale(self);
 
     _maskLayer = [CAShapeLayer layer];
     _maskLayer.fillColor = NULL;
@@ -178,22 +216,22 @@ static const CGFloat kArcLineWidth = 6.5;
     _maskLayer.lineCap = kCALineCapRound;
     _maskLayer.strokeStart = 0.0;
     _maskLayer.strokeEnd = _lastStrokeEnd;
-    _maskLayer.contentsScale = kMPLayerScale;
+    _maskLayer.contentsScale = MPViewScale(self);
 
     _gradientLayer = [CALayer layer];
     _gradientLayer.contents = (__bridge id)mp_arc_gradient_image(palette);
     _gradientLayer.contentsGravity = kCAGravityResize;
-    _gradientLayer.contentsScale = kMPLayerScale;
+    _gradientLayer.contentsScale = MPViewScale(self);
     _gradientLayer.mask = _maskLayer;
 
     _centerLayer = [CATextLayer layer];
     _centerLayer.alignmentMode = kCAAlignmentCenter;
-    _centerLayer.contentsScale = kMPLayerScale;
+    _centerLayer.contentsScale = MPViewScale(self);
     _centerLayer.truncationMode = kCATruncationNone;
 
     _subLayer = [CATextLayer layer];
     _subLayer.alignmentMode = kCAAlignmentCenter;
-    _subLayer.contentsScale = kMPLayerScale;
+    _subLayer.contentsScale = MPViewScale(self);
     _subLayer.truncationMode = kCATruncationEnd;
 
     [self.layer addSublayer:_trackLayer];
@@ -370,13 +408,13 @@ static const CGFloat kArcLineWidth = 6.5;
         _fillMask = [CAShapeLayer layer];
         _fillMask.fillColor = CGColorGetConstantColor(kCGColorBlack);
         _fillMask.strokeColor = NULL;
-        _fillMask.contentsScale = kMPLayerScale;
+        _fillMask.contentsScale = MPViewScale(self);
 
         _fillLayer = [CAGradientLayer layer];
         _fillLayer.colors = @[ (__bridge id)topFillColor.CGColor, (__bridge id)bottomFillColor.CGColor ];
         _fillLayer.startPoint = CGPointMake(0.5, 1.0); /* top (y-up layer space) */
         _fillLayer.endPoint = CGPointMake(0.5, 0.0);   /* bottom */
-        _fillLayer.contentsScale = kMPLayerScale;
+        _fillLayer.contentsScale = MPViewScale(self);
         _fillLayer.mask = _fillMask;
 
         _lineLayer = [CAShapeLayer layer];
@@ -385,7 +423,7 @@ static const CGFloat kArcLineWidth = 6.5;
         _lineLayer.lineWidth = 1.5;
         _lineLayer.lineCap = kCALineCapRound;
         _lineLayer.lineJoin = kCALineJoinRound;
-        _lineLayer.contentsScale = kMPLayerScale;
+        _lineLayer.contentsScale = MPViewScale(self);
 
         [self.layer addSublayer:_fillLayer];
         [self.layer addSublayer:_lineLayer];
@@ -529,14 +567,14 @@ static const CGFloat kArcLineWidth = 6.5;
 
         _trackLayer = [CALayer layer];
         _trackLayer.backgroundColor = mp_white(0.10);
-        _trackLayer.contentsScale = kMPLayerScale;
+        _trackLayer.contentsScale = MPViewScale(self);
 
         _fillLayer = [CAGradientLayer layer];
         _fillLayer.startPoint = CGPointMake(0.0, 0.5);
         _fillLayer.endPoint = CGPointMake(1.0, 0.5);
         _fillLayer.anchorPoint = CGPointMake(0.0, 0.5);
         _fillLayer.masksToBounds = YES;
-        _fillLayer.contentsScale = kMPLayerScale;
+        _fillLayer.contentsScale = MPViewScale(self);
 
         [self.layer addSublayer:_trackLayer];
         [self.layer addSublayer:_fillLayer];
@@ -636,7 +674,7 @@ static const CGFloat kArcLineWidth = 6.5;
         _trackLayer = [CALayer layer];
         _trackLayer.backgroundColor = mp_white(0.08);
         _trackLayer.masksToBounds = YES;
-        _trackLayer.contentsScale = kMPLayerScale;
+        _trackLayer.contentsScale = MPViewScale(self);
         [self.layer addSublayer:_trackLayer];
 
         CGColorRef colors[4] = {
@@ -651,7 +689,7 @@ static const CGFloat kArcLineWidth = 6.5;
             seg.cornerRadius = 2.0;
             seg.anchorPoint = CGPointZero;
             seg.hidden = YES;
-            seg.contentsScale = kMPLayerScale;
+            seg.contentsScale = MPViewScale(self);
             [_trackLayer addSublayer:seg];
             _segments[i] = seg;
             _lastWidths[i] = -1;
@@ -757,7 +795,7 @@ static NSImageSymbolConfiguration *mp_button_symbol_config(void) {
 
         _circleLayer = [CALayer layer];
         _circleLayer.borderWidth = 0.6;
-        _circleLayer.contentsScale = kMPLayerScale;
+        _circleLayer.contentsScale = MPViewScale(self);
         [self.layer addSublayer:_circleLayer];
 
         _imageView = [[NSImageView alloc] initWithFrame:NSZeroRect];
@@ -826,21 +864,37 @@ static NSImageSymbolConfiguration *mp_button_symbol_config(void) {
     if (_active) [self refreshAppearance];
 }
 
+/* The dashboard around the button decides: its theme can be high contrast
+ * without the system option. A button built later learns it on arrival. */
+- (BOOL)highContrast {
+    for (NSView *v = self.superview; v; v = v.superview)
+        if ([v isKindOfClass:MPDashboardView.class]) return ((MPDashboardView *)v).effectiveTheme == MPGlassThemeHighContrast;
+    return NO;
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.window) [self refreshAppearance];
+}
+
 - (void)refreshAppearance {
+    const BOOL solid = [self highContrast];
     NSColor *tint;
     CGColorRef fill, border;
     if (_active) {
         tint = _activeColor;
         fill = [_activeColor colorWithAlphaComponent:0.18].CGColor;
-        border = [_activeColor colorWithAlphaComponent:0.45].CGColor;
+        border = [_activeColor colorWithAlphaComponent:solid ? 1.0 : 0.45].CGColor;
     } else {
         BOOL lit = _hovered || _pressed;
-        tint = [NSColor colorWithWhite:1.0 alpha:lit ? 0.95 : 0.68];
+        tint = [NSColor colorWithWhite:1.0 alpha:lit ? 0.95 : solid ? 0.86 : 0.68];
         fill = mp_white(_pressed ? 0.20 : (_hovered ? 0.14 : 0.07));
-        border = mp_white(0.10);
+        border = mp_white(solid ? 0.60 : 0.10);
     }
     [CATransaction begin];
-    [CATransaction setAnimationDuration:0.12];
+    if (MPDashboardView.reduceMotion()) [CATransaction setDisableActions:YES];
+    else [CATransaction setAnimationDuration:0.12];
+    _circleLayer.borderWidth = solid ? 1.0 : 0.6;
     _circleLayer.backgroundColor = fill;
     _circleLayer.borderColor = border;
     [CATransaction commit];

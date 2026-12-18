@@ -77,3 +77,19 @@ Executed by local Claude Code (`opus`, `effort: high`) and independently verifie
   - Non-secret cache saved to `~/.claude/macpulse_quota_cache.json` (`0600`) for instant Frame-0 rendering; 300s auto-refresh timer automatically pauses/cancels while widget & popover are occluded/hidden; calls `malloc_zone_pressure_relief(NULL, 0)` after every refresh.
 - Added CleanMyMac dark-glass **`AI 额度`** card (Full Mode + Compact Mode strip + Settings `显示 AI 额度` switch + manual refresh button).
 - Live verified on PID `70240`: **Physical Footprint `23.9 MB` (Peak `24.6 MB`)**, **`0.0%` CPU**, **`0 leaks`**, binary **`259 KB`**, zero Swift/SwiftUI/Combine/Metal dependencies, zero text truncation across all views.
+
+## 2026-12-11 20:45–21:15 CST — v3.0.1 AI Quota Resilience & Direct-HTTP Upgrade
+
+- **Root cause fixed**: Claude Code's 8-hour Keychain OAuth `accessToken` expired during Claude Desktop usage, returning HTTP `401` and freezing Claude at stale morning percentages while the card header used `MAX(claude, codex)` timestamps and hid `stale`/`error_msg`.
+- **Claude 3-layer zero-downtime waterfall (`v2/ui/MPQuotaMonitor.m`)**:
+  - **L1 Direct OAuth HTTP** (~150 ms, zero subprocess, `utilization_precise` + exact `resets_at`, volatile `mp_secure_zero` buffer wipe).
+  - **L2 Zero-token CLI auto-heal** (inspired by `Juejin Usage.app`): on expired token / `401`/`403`, spawns `claude -p /usage --output-format json --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence` in `/tmp` with `DISABLE_TELEMETRY=1` (0 tokens, 0 turns, \$0) so Claude Code safely renews its own Keychain token under its own locks, then re-queries OAuth (with ANSI-stripped `/usage` + reset-time text parsing fallback on 429).
+  - **L3 Live Desktop / abtop fallback**: reads `~/Library/Application Support/Claude/plan-usage-history.json` (org-UUID matched, 7-day reset rollover) and `~/.claude/abtop-rate-limits.json` (`used_percentage` supported).
+  - Plan badge now reads `~/.claude.json` `oauthAccount.planDisplayName` (`Ultra`) with Keychain tier fallback; account switches (`account_id`) immediately invalidate stale snapshots.
+- **Codex 2-layer direct-HTTP fast path (`v2/ui/MPQuotaMonitor.m`)**:
+  - Reads `~/.codex/auth.json` read-only (JWT `exp` check + `mp_secure_zero`), calls `GET https://chatgpt.com/backend-api/wham/usage` directly (~200 ms, zero `codex app-server` subprocess!) with 429 backoff & API-key detection, and atomically writes `aiusage`-compatible `~/.claude/codex_rate_limits.json`. Falls back to `codex app-server --stdio` only for token auto-heal.
+- **Concurrent refresh, Wake hook & Truthful UI (`MPQuotaMonitor.m`, `MPDashboardView.m`, `main.m`)**:
+  - Claude & Codex refresh concurrently via `dispatch_group_t` (**713 ms** end-to-end live force refresh across both providers).
+  - Added `NSWorkspaceDidWakeNotification` observer (+2 s settle delay) for instant post-sleep refresh.
+  - Honest per-row & header staleness indicators (`部分过期` / `缓存数据`, amber `X小时前·Token过期`, compact `(旧)`), fixed sub-label width clamping (`MAX` → clamped remaining width), and added dynamic source+freshness hover tooltip on the refresh button.
+- **Verified**: 29/29 unit + live integration checks passed (`0` compiler warnings on macOS 13–26 SDKs), **Physical Footprint `25 MB`**, **`0.0%` CPU**, binary **`408 KB`**, zero Swift/SwiftUI/Combine/Metal dependencies.

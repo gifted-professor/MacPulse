@@ -2,18 +2,21 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+NSString *MPScanMarkdown(NSDictionary *result);
+
 /*
- * MacPulse v2.2 — Native AppKit AI Smart Disk Scanner window.
+ * MacPulse v5.0 — Native AppKit disk workspace.
  *
  * Lazily instantiated when the user clicks "AI 扫盘" from the Storage card or
  * menu bar context menu, and torn down completely on close (zero idle footprint).
  * Runs scanner/smart_disk_scan.py asynchronously with live NDJSON progress,
  * tier filtering, folder drill-down, reversible Trash action (strictly gated),
- * Markdown report export, and interactive Gemini follow-up Q&A.
+ * Markdown report export, context permissions and multi-engine follow-up Q&A.
  */
 @interface MPDiskScanWindowController : NSObject <NSWindowDelegate, NSTextFieldDelegate>
 
 @property (nonatomic, readonly) NSWindow *window;
+@property (nonatomic, readonly) BOOL isExecutingOperation;
 @property (nonatomic, copy, nullable) void (^onWindowClosed)(void);
 
 - (instancetype)initWithInitialVolume:(nullable NSString *)volumePath;

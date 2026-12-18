@@ -4,6 +4,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/* AppKit manages view backing layers. Explicit drawing layers, including
+   gradient masks and text, must follow the receiving window separately. */
+extern void MPUpdateDrawingScale(NSView *view);
+@interface MPGaugeView : NSView
+@end
+
 typedef NS_ENUM(NSInteger, MPArcPalette) {
     MPArcPaletteCPU = 0,     /* coral-pink -> warm tangerine */
     MPArcPaletteMemory = 1,  /* electric violet -> sky cyan  */
@@ -11,7 +17,7 @@ typedef NS_ENUM(NSInteger, MPArcPalette) {
 
 /* GPU-native arc gauge: pre-baked static 2x gradient CGImage masked by CAShapeLayer.strokeEnd.
  * ZERO CPU conic rasterization (argb32_shade_conic_RGB completely eliminated). */
-@interface MPArcGaugeView : NSView
+@interface MPArcGaugeView : MPGaugeView
 - (instancetype)initWithFrame:(NSRect)frame palette:(MPArcPalette)palette;
 - (void)updateProgress:(double)progress
             centerText:(const char *)centerText
@@ -20,7 +26,7 @@ typedef NS_ENUM(NSInteger, MPArcPalette) {
 @end
 
 /* Smooth cubic-bezier sparkline using direct CAShapeLayer + vertical CAGradientLayer mask. */
-@interface MPSparklineView : NSView
+@interface MPSparklineView : MPGaugeView
 - (instancetype)initWithFrame:(NSRect)frame
                     lineColor:(NSColor *)lineColor
                  topFillColor:(NSColor *)topFillColor
@@ -33,7 +39,7 @@ typedef NS_ENUM(NSInteger, MPArcPalette) {
 @end
 
 /* Capsule progress bar with dynamic gradient colors for Disk / Compact pills. */
-@interface MPGradientBarView : NSView
+@interface MPGradientBarView : MPGaugeView
 - (instancetype)initWithFrame:(NSRect)frame
                    startColor:(NSColor *)startColor
                      endColor:(NSColor *)endColor;
@@ -42,12 +48,12 @@ typedef NS_ENUM(NSInteger, MPArcPalette) {
 @end
 
 /* 4-segment stacked memory bar: App (violet), Wired (coral), Compressed (amber), Cached (cyan). */
-@interface MPMemoryBreakdownView : NSView
+@interface MPMemoryBreakdownView : MPGaugeView
 - (void)updateWithMemory:(const mp_memory_t *)mem;
 @end
 
 /* Subtle circular glass hover icon button. */
-@interface MPGlassIconButton : NSView
+@interface MPGlassIconButton : MPGaugeView
 @property (nonatomic, assign) BOOL active;
 @property (nonatomic, strong) NSColor *activeColor;
 @property (nonatomic, copy, nullable) void (^onClick)(void);
