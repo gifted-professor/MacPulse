@@ -16,6 +16,7 @@ static NSString *const kKeyWidgetPosX      = @"widgetPosX";
 static NSString *const kKeyWidgetPosTopY   = @"widgetPosTopY";
 static NSString *const kKeyLaunchAtLogin   = @"launchAtLogin"; /* notification payload only */
 static NSString *const kKeyShowAIQuota     = @"showAIQuota";   /* v2.1 */
+static NSString *const kKeyAIQuotaPoolMask = @"aiQuotaPoolMask";
 static NSString *const kKeyShowVpsTraffic   = @"showVpsTraffic";   /* v3.2 */
 static NSString *const kKeyEnableLocalAPI   = @"enableLocalAPI";   /* v3.3 */
 static NSString *const kKeyEnableTailscaleAPI = @"enableTailscaleAPI"; /* v3.3 */
@@ -73,6 +74,7 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
 @synthesize menuBarStyle = _menuBarStyle;
 @synthesize glassTheme = _glassTheme;
 @synthesize showAIQuota = _showAIQuota;
+@synthesize aiQuotaPoolMask = _aiQuotaPoolMask;
 @synthesize showVpsTraffic = _showVpsTraffic;
 @synthesize enableLocalAPI = _enableLocalAPI;
 @synthesize enableTailscaleAPI = _enableTailscaleAPI;
@@ -113,6 +115,13 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
             _showAIQuota = YES;
         } else {
             _showAIQuota = [_defaults boolForKey:kKeyShowAIQuota];
+        }
+
+        if ([_defaults objectForKey:kKeyAIQuotaPoolMask] == nil) {
+            _aiQuotaPoolMask = MP_AI_POOL_MASK_ALL;
+        } else {
+            NSInteger raw = [_defaults integerForKey:kKeyAIQuotaPoolMask];
+            _aiQuotaPoolMask = (NSUInteger)raw & MP_AI_POOL_MASK_ALL;
         }
 
         if ([_defaults objectForKey:kKeyShowVpsTraffic] == nil) {
@@ -191,6 +200,14 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
     _showAIQuota = showAIQuota;
     [_defaults setBool:showAIQuota forKey:kKeyShowAIQuota];
     [self postChangeForKey:kKeyShowAIQuota];
+}
+
+- (void)setAiQuotaPoolMask:(NSUInteger)aiQuotaPoolMask {
+    aiQuotaPoolMask &= MP_AI_POOL_MASK_ALL;
+    if (_aiQuotaPoolMask == aiQuotaPoolMask) return;
+    _aiQuotaPoolMask = aiQuotaPoolMask;
+    [_defaults setInteger:(NSInteger)aiQuotaPoolMask forKey:kKeyAIQuotaPoolMask];
+    [self postChangeForKey:kKeyAIQuotaPoolMask];
 }
 
 - (void)setShowVpsTraffic:(BOOL)showVpsTraffic {

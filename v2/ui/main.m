@@ -894,8 +894,9 @@ static mp_shm_quotas_t MPSharedPools(const mp_ai_quota_t *q) {
     /* Placement / visibility are applied by MPWidgetController's own observer;
      * its onVisibilityChange callback re-evaluates the proc sampler. */
     if ([key isEqualToString:@"refreshInterval"]) [self startTimer];
-    if ([key isEqualToString:@"showAIQuota"]) {
-        if (_settings.showAIQuota && (_widget.isActuallyVisible || [self popoverVisible])) [_quota refreshIfStale:NO];
+    if ([key isEqualToString:@"showAIQuota"] || [key isEqualToString:@"aiQuotaPoolMask"]) {
+        BOOL aiEnabled = _settings.showAIQuota && ((_settings.aiQuotaPoolMask & MP_AI_POOL_MASK_ALL) != 0);
+        if (aiEnabled && (_widget.isActuallyVisible || [self popoverVisible])) [_quota refreshIfStale:NO];
         [self updateQuotaTimer];
     }
     if ([key isEqualToString:@"showVpsTraffic"]) {
@@ -1144,14 +1145,16 @@ static mp_shm_quotas_t MPSharedPools(const mp_ai_quota_t *q) {
 /* 300 s refresh timer exists only while the AI card is enabled and a
  * dashboard surface is on screen. */
 - (void)updateQuotaTimer {
-    BOOL need = _settings.showAIQuota && (_widget.isActuallyVisible || [self popoverVisible]);
+    BOOL need = _settings.showAIQuota && ((_settings.aiQuotaPoolMask & MP_AI_POOL_MASK_ALL) != 0) &&
+                (_widget.isActuallyVisible || [self popoverVisible]);
     if (need && !_quotaTimer) {
         uint64_t iv = (uint64_t)MP_QUOTA_AUTO_INTERVAL_SEC * NSEC_PER_SEC;
         _quotaTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         __weak __typeof__(self) weakSelf = self;
         dispatch_source_set_event_handler(_quotaTimer, ^{
             MPAppDelegate *s = weakSelf; if (!s) return;
-            if (s->_settings.showAIQuota && (s->_widget.isActuallyVisible || [s popoverVisible])) [s->_quota refreshIfStale:NO];
+            if (s->_settings.showAIQuota && ((s->_settings.aiQuotaPoolMask & MP_AI_POOL_MASK_ALL) != 0) &&
+                (s->_widget.isActuallyVisible || [s popoverVisible])) [s->_quota refreshIfStale:NO];
         });
         dispatch_source_set_timer(_quotaTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)iv), iv, iv / 10);
         dispatch_resume(_quotaTimer);

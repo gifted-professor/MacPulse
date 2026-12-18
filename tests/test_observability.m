@@ -19,6 +19,7 @@ static void require(BOOL passed, const char *what) {
 - (BOOL)widgetVisible { return NO; }
 - (BOOL)showVpsTraffic { return NO; }
 - (BOOL)showAIQuota { return NO; }
+- (NSUInteger)aiQuotaPoolMask { return MP_AI_POOL_MASK_ALL; }
 - (BOOL)enableLocalAPI { return NO; }
 - (BOOL)enableTailscaleAPI { return NO; }
 - (BOOL)enableSystemAlerts { return YES; }

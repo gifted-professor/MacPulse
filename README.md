@@ -326,8 +326,8 @@ MacPulse 内置 **零反代 GPT / Codex OAuth 切号**，以及对所有外部�
 - **双模自动适配**：
   - 本机已安装 `magpie` 时，通过 `MAGPIE_NO_KEYCHAIN=1 magpie accounts ...` 与 Magpie 共用账号库与锁，避免轮换 `refresh_token` 互顶。
   - 其他 Mac 未安装 `magpie` 时，自动启用原生账号池（`~/.config/macpulse/codex_accounts.json`，`0600`），切号前回存可能轮换的 `refresh_token`，并通过独立临时 `CODEX_HOME` 调用官方 `codex login` 登录新号。
-- **未配置自动隐藏（新机开箱干净）**：
-  - **AI 额度卡片**：仅显示本机已登录或已安装的池（Claude / Codex / AGY），未登录/未安装的池不占位；四池均未配置时整张卡片自动隐藏。
+- **未配置自动隐藏与按池自定义展示（新机开箱干净）**：
+  - **AI 额度卡片**：仅显示本机已登录或已安装的池（Claude / Codex / AGY），未登录/未安装的池不占位；四池均未配置时整张卡片自动隐藏。可在设置抽屉的「AI 展示项」按需单独开关 `Claude`、`Codex`、`Gemini`、`AGY 3P`（持久化于偏好 `aiQuotaPoolMask`），卡片与精简条自动伸缩高度。
   - **VPS 流量卡片**：无节点配置/缓存/远程 URL 时自动隐藏，不显示空白占位或报错。
   - **右键菜单**：未安装 `codex`/`magpie` 且无已存账号时隐藏「GPT OAuth 切号」子菜单；未安装 `SessionMesh`（无 `~/.local/session-mesh-compute/` 策略/状态文件）时隐藏「算力共享」菜单。
 

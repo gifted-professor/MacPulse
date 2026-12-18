@@ -49,6 +49,10 @@ extern NSNotificationName const MPSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL launchAtLogin;
 /* v2.1: show the live Claude / Codex quota card (UserDefaults "showAIQuota", default YES). */
 @property (nonatomic, assign) BOOL showAIQuota;
+/* Per-pool visibility bitmask (UserDefaults "aiQuotaPoolMask", default 0xF = all 4 pools):
+ * bit 0 = Claude, bit 1 = Codex, bit 2 = AGY Gemini, bit 3 = AGY Claude/GPT. */
+#define MP_AI_POOL_MASK_ALL 0x0Fu
+@property (nonatomic, assign) NSUInteger aiQuotaPoolMask;
 /* v3.2: show the live VPS traffic & remaining quota card (UserDefaults "showVpsTraffic", default YES). */
 @property (nonatomic, assign) BOOL showVpsTraffic;
 /* v3.3: embedded local & Tailscale HTTP telemetry hub (default YES). */

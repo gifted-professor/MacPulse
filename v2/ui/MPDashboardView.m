@@ -29,7 +29,7 @@ const CGFloat MPDashboardWidgetWidth = 356.0;
 #define MP_CPU_DRAWER_H 161.0
 #define MP_MEM_DRAWER_H 206.0
 #define MP_PROC_DETAIL_H 52.0
-#define MP_SET_DRAWER_H 333.0
+#define MP_SET_DRAWER_H 361.0
 #define MP_AI_CARD_H(n) (11.0 + 16.0 + 9.0 + (n) * MP_AI_ROW_H + ((n) - 1) * MP_GAP + 11.0)
 #define MP_AI_ROW_H     44.0
 #define MP_AI_POOLS     4
@@ -629,7 +629,7 @@ typedef struct {
 
     /* settings drawer */
     MPGlassCard *_setDrawer;
-    NSArray<MPGlassCard *> *_chipsPlacement, *_chipsTheme, *_chipsInterval, *_chipsMenuBar;
+    NSArray<MPGlassCard *> *_chipsPlacement, *_chipsTheme, *_chipsInterval, *_chipsMenuBar, *_chipsAIPools;
     NSSwitch *_loginSwitch;
     MPGlassCard *_btnToggleWidget;
     MPLabel *_btnToggleWidgetLabel;
@@ -1907,7 +1907,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     _loginSwitch.action = @selector(loginSwitchChanged:);
     [_setDrawer addSubview:_loginSwitch];
 
-    /* v2.1: AI quota card toggle (measured label, never truncated). */
+    /* v2.1: AI quota card toggle + per-pool visibility chips. */
     MPLabel *at = MPAdd(_setDrawer, MPMakeLabel(MPFont(10.5, NSFontWeightMedium), MPWhite(0.75), NSTextAlignmentLeft),
                         NSMakeRect(11, 186, 120, 14));
     at.stringValue = @"显示 AI 额度";
@@ -1921,29 +1921,48 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     _aiSwitch.action = @selector(aiSwitchChanged:);
     [_setDrawer addSubview:_aiSwitch];
 
+    NSArray<NSString *> *poolTitles = @[ @"Claude", @"Codex", @"Gemini", @"AGY 3P" ];
+    NSMutableArray<MPGlassCard *> *poolChips = [NSMutableArray arrayWithCapacity:MP_AI_POOLS];
+    for (int i = 0; i < MP_AI_POOLS; i++) {
+        const NSUInteger bit = (1u << i);
+        MPGlassCard *chip = [self chipWithTitle:poolTitles[(NSUInteger)i] action:^{
+            if (!st.showAIQuota) {
+                st.aiQuotaPoolMask = bit;
+                st.showAIQuota = YES;
+            } else {
+                st.aiQuotaPoolMask = st.aiQuotaPoolMask ^ bit;
+            }
+            refresh();
+        }];
+        chip.toolTip = @"点击单独显示或隐藏该 AI 额度池";
+        [poolChips addObject:chip];
+    }
+    _chipsAIPools = poolChips;
+    [self addSettingRow:@"AI 展示项" chips:_chipsAIPools y:212];
+
     /* v3.2: VPS traffic card toggle. */
     MPLabel *vt = MPAdd(_setDrawer, MPMakeLabel(MPFont(10.5, NSFontWeightMedium), MPWhite(0.75), NSTextAlignmentLeft),
-                        NSMakeRect(11, 214, 120, 14));
+                        NSMakeRect(11, 242, 120, 14));
     vt.stringValue = @"显示 VPS 流量";
-    vt.frame = NSMakeRect(11, 214, MAX(120.0, vt.textWidth + 2 * MP_LABEL_INSET + 2), 14);
+    vt.frame = NSMakeRect(11, 242, MAX(120.0, vt.textWidth + 2 * MP_LABEL_INSET + 2), 14);
     _vpsSwitch = [[NSSwitch alloc] initWithFrame:NSZeroRect];
     _vpsSwitch.controlSize = NSControlSizeMini;
     [_vpsSwitch sizeToFit];
     NSSize vsw = _vpsSwitch.frame.size;
-    _vpsSwitch.frame = NSMakeRect(MP_INNER - 11 - vsw.width, 211 + (20 - vsw.height) / 2.0, vsw.width, vsw.height);
+    _vpsSwitch.frame = NSMakeRect(MP_INNER - 11 - vsw.width, 239 + (20 - vsw.height) / 2.0, vsw.width, vsw.height);
     _vpsSwitch.target = self;
     _vpsSwitch.action = @selector(vpsSwitchChanged:);
     [_setDrawer addSubview:_vpsSwitch];
 
     /* v4.1: system notification toggle. */
     MPLabel *nt = MPAdd(_setDrawer, MPMakeLabel(MPFont(10.5, NSFontWeightMedium), MPWhite(0.75), NSTextAlignmentLeft),
-                        NSMakeRect(11, 242, 160, 14));
+                        NSMakeRect(11, 270, 160, 14));
     nt.stringValue = @"系统告警通知";
     _alertSwitch = [[NSSwitch alloc] initWithFrame:NSZeroRect];
     _alertSwitch.controlSize = NSControlSizeMini;
     [_alertSwitch sizeToFit];
     NSSize nsw = _alertSwitch.frame.size;
-    _alertSwitch.frame = NSMakeRect(MP_INNER - 11 - nsw.width, 239 + (20 - nsw.height) / 2.0, nsw.width, nsw.height);
+    _alertSwitch.frame = NSMakeRect(MP_INNER - 11 - nsw.width, 267 + (20 - nsw.height) / 2.0, nsw.width, nsw.height);
     _alertSwitch.target = self;
     _alertSwitch.action = @selector(alertSwitchChanged:);
     _alertSwitch.toolTip = @"空间不足、持续换页、CPU 长时间满载等情况发送系统通知";
@@ -1952,15 +1971,15 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         void (^resolve)(void) = MPSettings.resolveAlertAuthorization;
         if (resolve) resolve();
     }];
-    _alertChip.frame = NSMakeRect(NSMinX(_alertSwitch.frame) - 8, 239, 0, 20);
+    _alertChip.frame = NSMakeRect(NSMinX(_alertSwitch.frame) - 8, 267, 0, 20);
     _alertChipState = -1;
     [_setDrawer addSubview:_alertChip];
 
     _apiStatusLabel = MPAdd(_setDrawer, MPMakeLabel(MPMono(9.5, NSFontWeightRegular), MPWhite(0.50), NSTextAlignmentLeft),
-                            NSMakeRect(11, 268, MP_INNER - 22, 13));
+                            NSMakeRect(11, 296, MP_INNER - 22, 13));
     if (c_apiStatus[0]) _apiStatusLabel.stringValue = [NSString stringWithUTF8String:c_apiStatus] ?: @"";
 
-    MPPassView *divider = [[MPPassView alloc] initWithFrame:NSMakeRect(11, 288, MP_INNER - 22, 1)];
+    MPPassView *divider = [[MPPassView alloc] initWithFrame:NSMakeRect(11, 316, MP_INNER - 22, 1)];
     divider.wantsLayer = YES;
     divider.layer.backgroundColor = MPWhite(0.09).CGColor;
     [_setDrawer addSubview:divider];
@@ -1970,7 +1989,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         MPDashboardView *s = weakSelf;
         if (s.onResetPosition) s.onResetPosition();
     } label:NULL];
-    reset.frame = NSMakeRect(11, 298, reset.frame.size.width, 24);
+    reset.frame = NSMakeRect(11, 326, reset.frame.size.width, 24);
     [_setDrawer addSubview:reset];
 
     MPLabel *toggleLabel = nil;
@@ -1980,7 +1999,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         [s applySettingsAnimated:YES];
     } label:&toggleLabel];
     _btnToggleWidgetLabel = toggleLabel;
-    _btnToggleWidget.frame = NSMakeRect(NSMaxX(reset.frame) + 8, 298, _btnToggleWidget.frame.size.width, 24);
+    _btnToggleWidget.frame = NSMakeRect(NSMaxX(reset.frame) + 8, 326, _btnToggleWidget.frame.size.width, 24);
     [_setDrawer addSubview:_btnToggleWidget];
 
     MPGlassCard *quit = [self textButton:@"退出" color:MPRGB(1.0, 0.45, 0.50, 1) fill:MPRGB(1.0, 0.35, 0.42, 0.16) bold:YES action:^{
@@ -1988,7 +2007,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
         if (s.onQuit) s.onQuit();
     } label:NULL];
     CGFloat qw = 52;
-    quit.frame = NSMakeRect(MP_INNER - 11 - qw, 298, qw, 24);
+    quit.frame = NSMakeRect(MP_INNER - 11 - qw, 326, qw, 24);
     quit.textLabel.frame = NSMakeRect(0, 4.5, qw, 14);
     [_setDrawer addSubview:quit];
 
@@ -2002,7 +2021,11 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
 }
 
 - (void)aiSwitchChanged:(NSSwitch *)sender {
-    _settings.showAIQuota = (sender.state == NSControlStateValueOn);
+    BOOL on = (sender.state == NSControlStateValueOn);
+    if (on && (_settings.aiQuotaPoolMask & MP_AI_POOL_MASK_ALL) == 0) {
+        _settings.aiQuotaPoolMask = MP_AI_POOL_MASK_ALL;
+    }
+    _settings.showAIQuota = on;
     sender.state = _settings.showAIQuota ? NSControlStateValueOn : NSControlStateValueOff;
     [self applySettingsAnimated:YES];
 }
@@ -2077,6 +2100,12 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     if (_loginSwitch.state != sv) _loginSwitch.state = sv;
     NSControlStateValue av = _settings.showAIQuota ? NSControlStateValueOn : NSControlStateValueOff;
     if (_aiSwitch.state != av) _aiSwitch.state = av;
+    NSUInteger poolMask = _settings.aiQuotaPoolMask & MP_AI_POOL_MASK_ALL;
+    for (NSUInteger i = 0; i < _chipsAIPools.count; i++) {
+        MPGlassCard *c = _chipsAIPools[i];
+        MPChipSetSelected(c, _settings.showAIQuota && ((poolMask & (1u << i)) != 0));
+        c.alphaValue = _settings.showAIQuota ? 1.0 : 0.48;
+    }
     NSControlStateValue vv = _settings.showVpsTraffic ? NSControlStateValueOn : NSControlStateValueOff;
     if (_vpsSwitch.state != vv) _vpsSwitch.state = vv;
     NSControlStateValue nv = _settings.enableSystemAlerts ? NSControlStateValueOn : NSControlStateValueOff;
@@ -2180,11 +2209,14 @@ static BOOL MPAIPoolUnconfiguredError(const char *err) {
 }
 
 - (int)computeAIVisibleMask {
+    int userMask = (int)(_settings.aiQuotaPoolMask & MP_AI_POOL_MASK_ALL);
+    if (userMask == 0) return 0;
     /* Before any quota snapshot arrives, hide unconfigured rows only once known. */
-    if (!_hasAIQuota) return _hasCodexAccounts && _codexAccounts.count > 0 ? (1 << 1) : 0;
+    if (!_hasAIQuota) return (_hasCodexAccounts && _codexAccounts.count > 0) ? ((1 << 1) & userMask) : 0;
     const mp_provider_quota_t *prov[MP_AI_POOLS] = { &_aiQuota.claude, &_aiQuota.codex, &_aiQuota.agy_gemini, &_aiQuota.agy_3p };
     int mask = 0;
     for (int i = 0; i < MP_AI_POOLS; i++) {
+        if (!(userMask & (1 << i))) continue;
         const mp_provider_quota_t *p = prov[i];
         BOOL codexHasAccts = (i == 1 && _hasCodexAccounts && _codexAccounts.count > 0);
         if (codexHasAccts || p->available || p->loading) {
@@ -2227,6 +2259,7 @@ static BOOL MPAIPoolUnconfiguredError(const char *err) {
     BOOL showVps = [self shouldShowVpsCard];
     if ((!showAI || !(aiMask & (1 << 1))) && _expandedSection == MPExpandSectionCodex) {
         _expandedSection = MPExpandSectionNone;
+        [self applySectionChrome];
     }
 
     if (compact) {
@@ -2435,7 +2468,8 @@ static BOOL MPAIPoolUnconfiguredError(const char *err) {
                            tooltip:vis ? @"隐藏桌面小组件" : @"显示桌面小组件"];
         _btnPrimary.active = vis;
     }
-    if (!_settings.showAIQuota && _expandedSection == MPExpandSectionCodex) {
+    if ((!_settings.showAIQuota || !(_settings.aiQuotaPoolMask & (1u << 1))) &&
+        _expandedSection == MPExpandSectionCodex) {
         _expandedSection = MPExpandSectionNone;
         if (_onExpandedSectionChange) _onExpandedSectionChange(MPExpandSectionNone);
     }

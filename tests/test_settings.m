@@ -61,6 +61,10 @@ static void require(BOOL passed, const char *what) {
     if (!_written) _written = [NSMutableDictionary dictionary];
     _written[key] = value;
 }
+- (void)setInteger:(NSInteger)value forKey:(NSString *)key {
+    if (!_written) _written = [NSMutableDictionary dictionary];
+    _written[key] = @(value);
+}
 @end
 
 int main(void) {
@@ -184,7 +188,30 @@ int main(void) {
         themed.glassTheme = (MPGlassTheme)42;
         require(themed.glassTheme == MPGlassThemeMidnight && [store.written[@"glassTheme"] isEqual:@"midnight"], "unknown theme falls back");
         [NSNotificationCenter.defaultCenter removeObserver:token];
+
+        /* Per-pool AI quota display bitmask: default all 4, persisted, clamped to 4 bits, notifies. */
+        [defaults setVolatileDomain:@{} forName:NSArgumentDomain];
+        MPSettings *poolDefault = [MPSettings new];
+        require(poolDefault.aiQuotaPoolMask == MP_AI_POOL_MASK_ALL, "aiQuotaPoolMask defaults to all 4 pools");
+        [defaults setVolatileDomain:@{@"aiQuotaPoolMask": @0xFF} forName:NSArgumentDomain];
+        require([MPSettings new].aiQuotaPoolMask == MP_AI_POOL_MASK_ALL, "stored aiQuotaPoolMask clamps to 4 bits");
+        [defaults setVolatileDomain:@{@"aiQuotaPoolMask": @0x05} forName:NSArgumentDomain];
+        require([MPSettings new].aiQuotaPoolMask == 0x05, "stored aiQuotaPoolMask reloads");
+        [defaults setVolatileDomain:@{} forName:NSArgumentDomain];
+        MemoryDefaults *poolStore = [MemoryDefaults new];
+        [poolDefault setValue:poolStore forKey:@"defaults"];
+        __block NSUInteger poolAnnounced = 0;
+        id poolToken = [NSNotificationCenter.defaultCenter addObserverForName:MPSettingsDidChangeNotification object:poolDefault queue:nil
+            usingBlock:^(NSNotification *note) { if ([note.userInfo[@"key"] isEqual:@"aiQuotaPoolMask"]) ++poolAnnounced; }];
+        poolDefault.aiQuotaPoolMask = 0x1A; /* clamped to 0x0A */
+        require(poolDefault.aiQuotaPoolMask == 0x0A && [poolStore.written[@"aiQuotaPoolMask"] isEqual:@0x0A], "aiQuotaPoolMask clamps and persists");
+        poolDefault.aiQuotaPoolMask = 0x0A; /* idempotent */
+        poolDefault.aiQuotaPoolMask = 0x00;
+        require(poolDefault.aiQuotaPoolMask == 0 && poolAnnounced == 2, "aiQuotaPoolMask notifies once per change");
+        [NSNotificationCenter.defaultCenter removeObserver:poolToken];
+
         [NSFileManager.defaultManager removeItemAtURL:home error:NULL];
+        puts("PASS MPSettings aiQuotaPoolMask default, clamp, round trip and notification");
         puts("PASS MPSettings high_contrast round trip, older names and unknown values");
         puts("PASS MPSettings alert switch defaults on, persists and notifies");
         puts("PASS MPSettings login plist, 0700 logs and mock launchctl enable/bootstrap/bootout incl. refusals");

@@ -18,9 +18,18 @@ static void check(BOOL condition, const char *message) {
 @property (nonatomic) BOOL compact;
 @property (nonatomic) MPGlassTheme theme;
 @property (nonatomic) BOOL login;
+@property (nonatomic) BOOL aiEnabled;
+@property (nonatomic) NSUInteger aiMask;
 @end
 @implementation FixtureSettings {
     BOOL _shown;
+}
+- (instancetype)init {
+    if ((self = [super init])) {
+        _aiEnabled = YES;
+        _aiMask = MP_AI_POOL_MASK_ALL;
+    }
+    return self;
 }
 - (MPGlassTheme)glassTheme { return _theme; }
 - (void)setGlassTheme:(MPGlassTheme)theme { _theme = theme; }
@@ -30,7 +39,10 @@ static void check(BOOL condition, const char *message) {
     [NSNotificationCenter.defaultCenter postNotificationName:MPSettingsDidChangeNotification object:self];
 }
 - (BOOL)compactMode { return self.compact; }
-- (BOOL)showAIQuota { return YES; }
+- (BOOL)showAIQuota { return _aiEnabled; }
+- (void)setShowAIQuota:(BOOL)showAIQuota { _aiEnabled = showAIQuota; }
+- (NSUInteger)aiQuotaPoolMask { return _aiMask & MP_AI_POOL_MASK_ALL; }
+- (void)setAiQuotaPoolMask:(NSUInteger)aiQuotaPoolMask { _aiMask = aiQuotaPoolMask & MP_AI_POOL_MASK_ALL; }
 - (BOOL)showVpsTraffic { return YES; }
 - (BOOL)launchAtLogin { return _login; }
 - (BOOL)enableSystemAlerts { return YES; }
@@ -62,6 +74,7 @@ static void check(BOOL condition, const char *message) {
 
 @interface MPDashboardView (Fixture)
 - (void)setSection:(MPExpandSection)section;
+- (void)aiSwitchChanged:(NSSwitch *)sender;
 @end
 
 @interface ShortScreen : NSObject
@@ -456,6 +469,43 @@ static void verifySettings(MPDashboardView *view, FixtureSettings *prefs) {
     MPSettings.resolveAlertAuthorization = nil;
     MPSettings.alertAuthorization = MPAlertAuthorizationUnavailable;
     [view applySettingsAnimated:NO];
+
+    /* Per-pool AI visibility chips in settings drawer: layout, live height resize, master switch interplay. */
+    NSArray<NSView *> *poolChips = [view valueForKey:@"chipsAIPools"];
+    check(poolChips.count == 4, "expected 4 AI pool chips");
+    check(NSMinX(poolChips[0].frame) > 65.0, "AI pool chips clear of row title");
+    for (NSUInteger i = 1; i < poolChips.count; i++) {
+        check(NSMaxX(poolChips[i - 1].frame) < NSMinX(poolChips[i].frame), "AI pool chips must not overlap");
+    }
+    NSView *aiCard = [view valueForKey:@"aiCard"];
+    check(!aiCard.hidden && aiCard.frame.size.height == 253, "4 pools height 253");
+    ((void (^)(void))[poolChips[0] valueForKey:@"onClick"])(); /* hide Claude -> 3 pools */
+    check(prefs.aiQuotaPoolMask == 0x0E && !aiCard.hidden && aiCard.frame.size.height == 199, "3 pools height 199");
+    ((void (^)(void))[poolChips[2] valueForKey:@"onClick"])(); /* hide Gemini -> 2 pools */
+    check(prefs.aiQuotaPoolMask == 0x0A && !aiCard.hidden && aiCard.frame.size.height == 145, "2 pools height 145");
+    ((void (^)(void))[poolChips[3] valueForKey:@"onClick"])(); /* hide AGY 3P -> 1 pool (Codex) */
+    check(prefs.aiQuotaPoolMask == 0x02 && !aiCard.hidden && aiCard.frame.size.height == 91, "1 pool height 91");
+    [view setSection:MPExpandSectionCodex];
+    check(view.expandedSection == MPExpandSectionCodex, "codex drawer opens while codex enabled");
+    prefs.aiQuotaPoolMask = 0x00;
+    [view applySettingsAnimated:NO];
+    check(aiCard.hidden && view.expandedSection == MPExpandSectionNone, "hiding codex hides card and closes codex drawer");
+    [view setSection:MPExpandSectionSettings];
+    NSSwitch *aiSwitch = [view valueForKey:@"aiSwitch"];
+    prefs.showAIQuota = NO;
+    [view applySettingsAnimated:NO];
+    check(aiSwitch.state == NSControlStateValueOff && poolChips[1].alphaValue < 0.6, "master off dims pool chips");
+    ((void (^)(void))[poolChips[1] valueForKey:@"onClick"])(); /* click Codex chip while master off -> shows only Codex */
+    check(prefs.showAIQuota && prefs.aiQuotaPoolMask == 0x02 && !aiCard.hidden && aiCard.frame.size.height == 91,
+          "clicking a pool chip while master off enables only that pool");
+    /* Restore all 4 pools for subsequent checks. */
+    prefs.aiQuotaPoolMask = 0x00;
+    prefs.showAIQuota = NO;
+    [view applySettingsAnimated:NO];
+    aiSwitch.state = NSControlStateValueOn;
+    [view aiSwitchChanged:aiSwitch];
+    check(prefs.showAIQuota && prefs.aiQuotaPoolMask == MP_AI_POOL_MASK_ALL && aiCard.frame.size.height == 253,
+          "turning master on with 0 mask restores all 4 pools");
 }
 
 static double linear(double v) { return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); }
@@ -728,6 +778,15 @@ int main(void) {
         check(!strip.hidden && strip.frame.size.height == 50, "compact four-pool geometry");
         for (NSString *s in @[@"Claude 剩 70%", @"Codex 剩 93%", @"AGY Gemini 剩 89%", @"AGY 3P 剩 100% 旧"])
             verifyLabel(strip.layer,s);
+        prefs.aiQuotaPoolMask = 0x03; /* Claude + Codex -> compact 1-row strip (30pt) */
+        [widget.dashboardView applySettingsAnimated:NO];
+        check(!strip.hidden && strip.frame.size.height == 30, "compact two-pool shrinks to single row");
+        prefs.aiQuotaPoolMask = 0x00;
+        [widget.dashboardView applySettingsAnimated:NO];
+        check(strip.hidden, "compact zero-pool hides strip");
+        prefs.aiQuotaPoolMask = MP_AI_POOL_MASK_ALL;
+        [widget.dashboardView applySettingsAnimated:NO];
+        check(!strip.hidden && strip.frame.size.height == 50, "compact four-pool restored");
         static const mp_engine_t missing = {0};
         [widget.dashboardView updateWithEngine:&missing animated:NO];
         NSView *card = [widget.dashboardView valueForKey:@"hardwareCard"];

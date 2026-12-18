@@ -266,9 +266,28 @@ static void testNativeBackend(NSString *root) {
     puts("PASS native backend: rotated token save-back, 0600 atomic swap, isolated codex login, symlink guard");
 }
 
+@interface MPCodexTestSettings : MPSettings
+@property (nonatomic) BOOL mockShowAI;
+@property (nonatomic) NSUInteger mockPoolMask;
+@end
+@implementation MPCodexTestSettings
+- (instancetype)init {
+    if ((self = [super init])) {
+        _mockShowAI = YES;
+        _mockPoolMask = MP_AI_POOL_MASK_ALL;
+    }
+    return self;
+}
+- (BOOL)showAIQuota { return _mockShowAI; }
+- (void)setShowAIQuota:(BOOL)v { _mockShowAI = v; }
+- (NSUInteger)aiQuotaPoolMask { return _mockPoolMask & MP_AI_POOL_MASK_ALL; }
+- (void)setAiQuotaPoolMask:(NSUInteger)m { _mockPoolMask = m & MP_AI_POOL_MASK_ALL; }
+- (BOOL)showVpsTraffic { return YES; }
+@end
+
 static void testDashboardDrawer(void) {
     [NSApplication sharedApplication];
-    MPSettings *settings = [MPSettings shared];
+    MPCodexTestSettings *settings = [MPCodexTestSettings new];
     MPDashboardView *dv = [[MPDashboardView alloc] initWithHostMode:MPDashboardHostModeDesktopWidget settings:settings];
     mp_ai_quota_t ai = {
         .claude = { .available = true, .primary_used_pct = 25, .primary_window_mins = 10080 },
