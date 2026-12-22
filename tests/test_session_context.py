@@ -213,6 +213,24 @@ class CredentialAndAdapterTests(unittest.TestCase):
         os.symlink(real_auth, innocent_link)
         self.assertTrue(sc.is_credential_path(innocent_link))
 
+    def test_shared_parent_token_does_not_imply_a_project_conflict(self):
+        self.tmp = self.tmp / "tmp_fixture"
+        target = self.tmp / "work/tmp_ablation_exp_04"
+        source = self._make_antigravity_fixture()
+        db = sqlite3.connect(source["db_path"])
+        try:
+            db.execute("UPDATE conversation_summaries SET workspace_uris = ? WHERE conversation_id = ?",
+                       (json.dumps([target.as_uri()]), "cid-active"))
+            db.commit()
+        finally:
+            db.close()
+        consent = {"allow_project_discovery": True}
+        sc.sync_context_index(consent=consent, db_path=self.db_path, source_overrides={"antigravity": source})
+        hits = sc.find_sessions_for_path(target.name, path=str(target), consent=consent, db_path=self.db_path)
+        self.assertEqual([(r["session_ref"], r["match_kind"]) for r in hits["items"]],
+                         [("antigravity:cid-active", "path_exact")])
+        self.assertEqual(sc._fts_query_terms("tmp", str(self.tmp / "tmp")), ["tmp"])
+
     def test_antigravity_ro_sync_tokenizer_redaction_and_brain_read(self):
         ag_ovr = self._make_antigravity_fixture()
         before_stat = os.stat(ag_ovr["db_path"])

@@ -42,7 +42,7 @@ static NSString *fakeJWT(NSString *email, NSString *acctId, NSString *plan) {
     NSString *h = b64url(@{ @"alg": @"RS256" });
     NSString *p = b64url(@{
         @"email": email,
-        @"exp": @1999999999,
+        @"exp": @1, /* The native refresh must stop before any network request. */
         @"https://api.openai.com/auth": @{
             @"chatgpt_account_id": acctId,
             @"chatgpt_plan_type": plan,
@@ -176,7 +176,75 @@ static void testMagpieBackend(NSString *root) {
     [mgr cancelAddAccount];
     require(waitFor(4.0, ^{ return (BOOL)(!mgr.state->adding); }), "add flow cancelled cleanly");
     require(strstr(mgr.state->status_msg, "已取消") != NULL, "cancel message shown");
+    require(![NSFileManager.defaultManager fileExistsAtPath:[home stringByAppendingPathComponent:@".config/macpulse/codex_accounts.json"]],
+            "magpie operation does not create native vault");
     puts("PASS magpie backend: cached load, zero-proxy switch, flag guard, cancel OAuth");
+}
+
+/* Exercise the successful network branch without opening a socket. */
+@interface MPFixtureAccountManager : MPCodexAccountManager
+@end
+@implementation MPFixtureAccountManager
+- (BOOL)fetchNativeQuotaWithAuth:(NSDictionary *)auth account:(mp_codex_account_t *)account {
+    require([auth[@"tokens"][@"account_id"] isEqualToString:[NSString stringWithUTF8String:account->account_id]],
+            "quota fetched with the correct credential");
+    account->has_quota = true;
+    account->used_pct = account->active ? 42 : 13;
+    account->window_mins = 10080;
+    return YES;
+}
+@end
+
+static void testUnsavedIdentity(NSString *root) {
+    NSString *home = [root stringByAppendingPathComponent:@"unsaved-home"];
+    NSString *authPath = [home stringByAppendingPathComponent:@".codex/auth.json"];
+    NSString *vaultPath = [home stringByAppendingPathComponent:@".config/macpulse/codex_accounts.json"];
+    NSDictionary *active = fakeAuth(@"current@test.invalid", @"acct-current", @"plus", @"rt_current");
+    writeJSON(authPath, active);
+    NSData *originalAuth = [NSData dataWithContentsOfFile:authPath];
+    MPCodexAccountManager *mgr = [MPCodexAccountManager new];
+    mgr.overrideHome = home;
+    mgr.forceNativeBackend = YES;
+    [mgr loadCachedAsync];
+    require(waitFor(4, ^{ return (BOOL)(mgr.state->count == 1); }), "unsaved identity visible on launch");
+    require(mgr.state->accounts[0].active && !strcmp(mgr.state->active_email, "current@test.invalid"),
+            "unsaved active identity marked correctly");
+    require(![NSFileManager.defaultManager fileExistsAtPath:vaultPath], "launch never creates credential copy");
+    [mgr refreshAccounts:NO];
+    require(waitFor(4, ^{ return (BOOL)(!mgr.state->loading && mgr.state->updated_at > 0); }), "automatic refresh completed");
+    require(mgr.state->count == 1 && mgr.state->accounts[0].active &&
+            !strcmp(mgr.state->accounts[0].error_msg, "Token过期"), "refreshed active row in memory only");
+    require(![NSFileManager.defaultManager fileExistsAtPath:vaultPath], "automatic refresh never creates vault");
+    require([originalAuth isEqualToData:[NSData dataWithContentsOfFile:authPath]], "passive operations preserve auth.json");
+
+    NSDictionary *saved = fakeAuth(@"saved@test.invalid", @"acct-saved", @"pro", @"rt_saved");
+    writeJSON(vaultPath, @{@"version": @1, @"accounts": @[
+        @{@"email": @"saved@test.invalid", @"account_id": @"acct-saved", @"auth": saved}
+    ]});
+    MPCodexAccountManager *second = [MPFixtureAccountManager new];
+    second.overrideHome = home;
+    second.forceNativeBackend = YES;
+    [second loadCachedAsync];
+    require(waitFor(4, ^{ return (BOOL)(second.state->count == 2); }), "saved and unsaved rows shown together");
+    [second refreshAccounts:YES];
+    require(waitFor(4, ^{ return (BOOL)(!second.state->loading && second.state->updated_at > 0); }), "manual refresh completed");
+    require(second.state->count == 2 && second.state->accounts[1].active && second.state->accounts[1].used_pct == 42,
+            "manual refresh preserves active row and its live quota");
+    NSData *originalVault = [NSData dataWithContentsOfFile:vaultPath];
+    NSDictionary *refreshedVault = [NSJSONSerialization JSONObjectWithData:originalVault options:0 error:NULL];
+    require([refreshedVault[@"accounts"] count] == 1 && [refreshedVault[@"accounts"][0][@"auth"] isEqual:saved] &&
+            [refreshedVault[@"accounts"][0][@"quota"][@"used_pct"] intValue] == 13,
+            "manual refresh stores quota only for the previously saved account");
+    [second switchToEmail:@"missing@test.invalid"];
+    require(waitFor(4, ^{ return (BOOL)(!second.state->switching && second.state->status_is_error); }), "missing target rejected");
+    require([originalVault isEqualToData:[NSData dataWithContentsOfFile:vaultPath]], "unknown target never imports active account");
+    [second switchToNextAccount];
+    require(waitFor(4, ^{ return (BOOL)(!second.state->switching && !second.state->loading &&
+                                       !strcmp(second.state->active_email, "saved@test.invalid")); }), "explicit switch works");
+    NSDictionary *vault = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:vaultPath] options:0 error:NULL];
+    require([vault[@"accounts"] count] == 2 && [vault[@"accounts"][1][@"auth"] isEqual:active],
+            "only an explicit switch saves the outgoing account");
+    puts("PASS unsaved Codex identity remains transient on launch and refresh, preserved on explicit switch");
 }
 
 static void testNativeBackend(NSString *root) {
@@ -207,7 +275,7 @@ static void testNativeBackend(NSString *root) {
          "cdir = pathlib.Path(os.environ['CODEX_HOME'])\n"
          "assert cdir.name.startswith('codex-oauth.')\n"
          "def b64(d): return base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip('=')\n"
-         "jwt = f\"{b64({'alg':'RS256'})}.{b64({'email':'three@test.invalid','exp':1999999999,'https://api.openai.com/auth':{'chatgpt_account_id':'acct-333','chatgpt_plan_type':'plus'}})}.sig\"\n"
+         "jwt = f\"{b64({'alg':'RS256'})}.{b64({'email':'three@test.invalid','exp':1,'https://api.openai.com/auth':{'chatgpt_account_id':'acct-333','chatgpt_plan_type':'plus'}})}.sig\"\n"
          "(cdir / 'auth.json').write_text(json.dumps({'auth_mode':'chatgpt','OPENAI_API_KEY':None,'tokens':{'id_token':jwt,'access_token':jwt,'refresh_token':'rt_three','account_id':'acct-333'}}))\n"
          "os.chmod(cdir / 'auth.json', 0o600)\n");
 
@@ -218,10 +286,13 @@ static void testNativeBackend(NSString *root) {
     __block int switched = 0;
     mgr.onDidSwitchAccount = ^{ ++switched; };
 
+    NSString *vaultPath = [home stringByAppendingPathComponent:@".config/macpulse/codex_accounts.json"];
+    NSData *originalVault = [NSData dataWithContentsOfFile:vaultPath];
     [mgr loadCachedAsync];
     require(waitFor(4.0, ^{ return (BOOL)(mgr.state->count == 2); }), "native cached load");
     require(mgr.state->backend == MPCodexBackendNative, "native backend");
     require(strcmp(mgr.state->active_email, "one@test.invalid") == 0, "one active");
+    require([originalVault isEqualToData:[NSData dataWithContentsOfFile:vaultPath]], "launch does not copy rotated credentials");
 
     /* Switch to two@test.invalid; rotated rt_one_v2_rotated must be saved back to vault! */
     [mgr switchToEmail:@"two@test.invalid"];
@@ -235,7 +306,6 @@ static void testNativeBackend(NSString *root) {
     require([activeDoc[@"tokens"][@"account_id"] isEqualToString:@"acct-222"], "auth.json switched to acct-222");
 
     /* Verify vault is 0600 and preserved rt_one_v2_rotated. */
-    NSString *vaultPath = [home stringByAppendingPathComponent:@".config/macpulse/codex_accounts.json"];
     require(lstat(vaultPath.fileSystemRepresentation, &st) == 0 && (st.st_mode & 0777) == 0600, "vault 0600");
     NSDictionary *vaultDoc = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:vaultPath] options:0 error:NULL];
     BOOL foundRotated = NO;
@@ -247,11 +317,25 @@ static void testNativeBackend(NSString *root) {
     }
     require(foundRotated, "rotated refresh_token saved back before switch");
 
-    /* Add third account via isolated CODEX_HOME `codex login` without touching active auth.json. */
+    /* A login made outside the switcher stays transient even when the user
+     * adds a different account via an isolated CODEX_HOME. */
+    writeJSON(authPath, fakeAuth(@"external@test.invalid", @"acct-external", @"pro", @"rt_external"));
     [mgr startAddAccount];
-    require(waitFor(6.0, ^{ return (BOOL)(!mgr.state->adding && mgr.state->count == 3); }), "native OAuth add account");
+    require(waitFor(6.0, ^{ return (BOOL)(!mgr.state->adding && !mgr.state->loading && mgr.state->count == 4); }), "native OAuth add account");
     activeDoc = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:authPath] options:0 error:NULL];
-    require([activeDoc[@"tokens"][@"account_id"] isEqualToString:@"acct-222"], "add account did not clobber active auth");
+    require([activeDoc[@"tokens"][@"account_id"] isEqualToString:@"acct-external"], "add account did not clobber active auth");
+    vaultDoc = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:vaultPath] options:0 error:NULL];
+    require([vaultDoc[@"accounts"] count] == 3 && [vaultDoc[@"accounts"][2][@"account_id"] isEqual:@"acct-333"],
+            "add saves only the requested login");
+
+    for (NSDictionary *unsupported in @[@{@"auth_mode": @"apikey"}, @{@"invalid": @YES}]) {
+        writeJSON(authPath, unsupported);
+        NSData *original = [NSData dataWithContentsOfFile:authPath];
+        [mgr switchToEmail:@"one@test.invalid"];
+        require(waitFor(4, ^{ return (BOOL)(!mgr.state->switching && mgr.state->status_is_error); }),
+                "unsupported login blocks switch");
+        require([original isEqualToData:[NSData dataWithContentsOfFile:authPath]], "unsupported login file preserved");
+    }
 
     /* Symlink attack guard on ~/.codex/auth.json: refuse to overwrite symlink target. */
     NSString *victim = [root stringByAppendingPathComponent:@"victim.txt"];
@@ -263,6 +347,12 @@ static void testNativeBackend(NSString *root) {
     require(mgr.state->status_is_error, "symlink switch rejected with error");
     NSString *victimAfter = [NSString stringWithContentsOfFile:victim encoding:NSUTF8StringEncoding error:NULL];
     require([victimAfter isEqualToString:@"SAFE"], "symlink target untouched");
+    require(unlink(authPath.fileSystemRepresentation) == 0, "remove fixture link");
+    [mgr switchToEmail:@"one@test.invalid"];
+    require(waitFor(4, ^{ return (BOOL)(switched == 2 && !mgr.state->switching && !mgr.state->loading); }),
+            "switch with no previous login");
+    activeDoc = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:authPath] options:0 error:NULL];
+    require([activeDoc[@"tokens"][@"refresh_token"] isEqualToString:@"rt_one_v2_rotated"], "restored previously rotated login");
     puts("PASS native backend: rotated token save-back, 0600 atomic swap, isolated codex login, symlink guard");
 }
 
@@ -387,6 +477,7 @@ int main(int argc, char **argv) {
         require(argc == 2, "temp directory required");
         NSString *root = [NSString stringWithUTF8String:argv[1]];
         testMagpieBackend(root);
+        testUnsavedIdentity(root);
         testNativeBackend(root);
         testDashboardDrawer();
     }

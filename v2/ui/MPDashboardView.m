@@ -1919,6 +1919,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     _aiSwitch.frame = NSMakeRect(MP_INNER - 11 - asw.width, 183 + (20 - asw.height) / 2.0, asw.width, asw.height);
     _aiSwitch.target = self;
     _aiSwitch.action = @selector(aiSwitchChanged:);
+    _aiSwitch.toolTip = @"开启后会读取本机登录信息并向已配置的服务查询额度。展示项只控制显示。";
     [_setDrawer addSubview:_aiSwitch];
 
     NSArray<NSString *> *poolTitles = @[ @"Claude", @"Codex", @"Gemini", @"AGY 3P" ];
@@ -1934,7 +1935,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
             }
             refresh();
         }];
-        chip.toolTip = @"点击单独显示或隐藏该 AI 额度池";
+        chip.toolTip = @"点击可开启额度查询。单项开关仅控制显示，关闭「显示 AI 额度」可停止自动查询。";
         [poolChips addObject:chip];
     }
     _chipsAIPools = poolChips;
@@ -1952,6 +1953,7 @@ static void MPChipSetSelected(MPGlassCard *c, BOOL sel) {
     _vpsSwitch.frame = NSMakeRect(MP_INNER - 11 - vsw.width, 239 + (20 - vsw.height) / 2.0, vsw.width, vsw.height);
     _vpsSwitch.target = self;
     _vpsSwitch.action = @selector(vpsSwitchChanged:);
+    _vpsSwitch.toolTip = @"开启后按本机配置查询 VPS 流量，可能连接远程节点。";
     [_setDrawer addSubview:_vpsSwitch];
 
     /* v4.1: system notification toggle. */

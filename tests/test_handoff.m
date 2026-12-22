@@ -40,6 +40,21 @@ static void require(BOOL ok, const char *message) {
 - (BOOL)enableLocalAPI { return YES; }
 @end
 
+@interface FirstRunPreferences : LocalPreferences
+@end
+@implementation FirstRunPreferences
+- (BOOL)showAIQuota { return NO; }
+- (BOOL)showVpsTraffic { return NO; }
+@end
+
+@interface AccountProbe : NSObject
+@property (nonatomic) NSUInteger reads;
+@end
+@implementation AccountProbe
+- (void)loadCachedAsync { ++_reads; }
+- (void)cancelActiveOperations {}
+@end
+
 /* Launch steps in the order they happened. Main thread only. */
 static NSMutableString *trace;
 
@@ -325,6 +340,36 @@ static void testColdStart(NSString *path, BOOL diskFirst) {
     [app applicationWillTerminate:[NSNotification notificationWithName:NSApplicationWillTerminateNotification object:nil]];
 }
 
+static void testFirstRun(void) {
+    trace = [NSMutableString string];
+    OfflineDelegate *app = [OfflineDelegate new];
+    IdleHub *hub = [IdleHub new];
+    hub.owner = app;
+    LocalQuota *ai = [LocalQuota new];
+    ai.disk = dispatch_semaphore_create(0);
+    AccountProbe *accounts = [AccountProbe new];
+    LocalVps *vps = [LocalVps new];
+    [app setValue:[FirstRunPreferences new] forKey:@"settings"];
+    [app setValue:ai forKey:@"quota"];
+    [app setValue:accounts forKey:@"codexAccounts"];
+    [app setValue:vps forKey:@"vps"];
+    [app setValue:[LocalMesh new] forKey:@"tailscale"];
+    [app startServicesWithServer:(MPTelemetryServer *)hub];
+    [app stopPreUIBackgroundEngine];
+    require(!hub.starts && !accounts.reads && [trace isEqual:@"mesh "], "first run reads optional caches or opens HTTP");
+    hub.onRequestVpsRefresh();
+    runUntil(0.05, ^{ return NO; });
+    require(!vps.manual && !vps.automatic, "VPS opt-out bypassed by HTTP");
+    [app setValue:[LocalPreferences new] forKey:@"settings"];
+    [app settingsChanged:@"showAIQuota"];
+    [app settingsChanged:@"showVpsTraffic"];
+    require(accounts.reads == 1 && [trace isEqual:@"mesh quota vps "], "opt-in must work without a relaunch");
+    dispatch_semaphore_signal(ai.disk);
+    require(runUntil(5, ^{ return (BOOL)ai->sample.claude.available; }), "opted-in quota did not arrive");
+    [app applicationWillTerminate:[NSNotification notificationWithName:NSApplicationWillTerminateNotification object:nil]];
+    puts("PASS first run skips HTTP, account and VPS caches until opt-in");
+}
+
 /* The user's limits hold from the first tick, not from the first background poll. */
 static void testAlertLimits(const char *home) {
     NSString *policy = MPAlertPolicyPath();
@@ -355,6 +400,7 @@ int main(void) {
                 mkdtemp(scratch) && !setenv("HOME",scratch,1), "private test home");
         NSString *path = [[NSString stringWithUTF8String:scratch] stringByAppendingPathComponent:@".cache/macpulse/telemetry.shm"];
         testAlertLimits(home);
+        @autoreleasepool { testFirstRun(); }
         @autoreleasepool { testColdStart(path, YES); }
         @autoreleasepool { testColdStart(path, NO); }
         puts("PASS MF-06 engine+SHM -> HTTP -> caches, hung disk blocks neither launch nor handoff, one push per sample");

@@ -50,7 +50,7 @@
 - **Plan label mapping**: `"prolite"` -> `"Pro Lite"`, `"pro"` -> `"Pro"`, `"plus"` -> `"Plus"`, `"team"` -> `"Team"`, `"enterprise"` -> `"Enterprise"`.
 - **Fast path**: Check `stat()` mtime on `~/.claude/codex_rate_limits.json`. If file exists and age < 240s (and not user forced refresh), read JSON directly (~10 µs, ZERO subprocess!).
 - **Live refresh path** (when cache missing, age >= 240s, or forced refresh):
-  - Spawn `/Users/giftedprofessor/.local/bin/codex` (fallback `/opt/homebrew/bin/codex`, `/usr/local/bin/codex`) with args `["app-server", "--stdio"]`, passing `PATH` containing `/Users/giftedprofessor/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` and proxy env if needed (inherits Clash Verge TUN/system proxy).
+  - Spawn `~/.local/bin/codex` (fallback `/opt/homebrew/bin/codex`, `/usr/local/bin/codex`) with args `["app-server", "--stdio"]`, passing `PATH` containing `$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` and proxy env if needed (inherits Clash Verge TUN/system proxy).
   - Write line 1: `{"id":1,"method":"initialize","params":{"clientInfo":{"name":"macpulse","version":"2.1"},"capabilities":{"experimentalApi":true}}}\n`
   - Read until JSON line with `"id": 1`, then write line 2: `{"id":2,"method":"account/rateLimits/read","params":{}}\n`
   - Read until JSON line with `"id": 2` (hard timeout 10s; always terminate child cleanly).

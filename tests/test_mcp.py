@@ -87,7 +87,7 @@ class MCP(unittest.TestCase):
         init = self.send("", {"protocolVersion": "2025-06-18"}, method="initialize")
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
         versions = (self.script.parent / "VERSION", self.script.parent.parent / "VERSION")
-        expected = next((p.read_text().strip() for p in versions if p.is_file()), "5.0.0")
+        expected = next((p.read_text().strip() for p in versions if p.is_file()), "5.0.1")
         self.assertEqual(init["result"]["serverInfo"]["version"], expected)
         self.server.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
         names = {item["name"] for item in self.send("", method="tools/list")["result"]["tools"]}
@@ -437,7 +437,7 @@ class MCPUnit(unittest.TestCase):
         bundle = self.home / "scanner"
         bundle.mkdir()
         with patch.object(mcp, "__file__", str(bundle / "macpulse_mcp.py")):
-            self.assertEqual(init()["serverInfo"]["version"], "5.0.0")
+            self.assertEqual(init()["serverInfo"]["version"], "5.0.1")
             (self.home / "VERSION").write_text("6.0.1\n")
             (bundle / "VERSION").write_text("do-not-echo\n")
             self.assertEqual(init()["serverInfo"]["version"], "6.0.1")

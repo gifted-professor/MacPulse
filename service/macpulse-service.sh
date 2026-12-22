@@ -107,10 +107,10 @@ read_api_port() {
 
 read_enable_local_api() {
     local raw
-    raw="$(defaults read "$LABEL" enableLocalAPI 2>/dev/null || echo 1)"
+    raw="$(defaults read "$LABEL" enableLocalAPI 2>/dev/null || echo 0)"
     case "$raw" in
-        0|false|FALSE|no|NO) echo 0 ;;
-        *) echo 1 ;;
+        1|true|TRUE|yes|YES) echo 1 ;;
+        *) echo 0 ;;
     esac
 }
 
@@ -553,7 +553,7 @@ cmd_install_agent() {
         stop_if_loaded_or_running
         prepare_logs
     fi
-    # 注意：复制到系统盘而非软链到外接盘 /Volumes/SN580X，确保开机登录阶段外接盘尚未挂载完成时 launchd 仍能正常加载
+    # 注意：复制到系统盘而非软链到外接盘，确保开机登录阶段外接盘尚未挂载完成时 launchd 仍能正常加载
     agent_plist install
     echo "已安装 LaunchAgent 到: $LIVE_PLIST"
     if (( bootstrap )); then

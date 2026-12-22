@@ -32,7 +32,7 @@ done
 
 DEST="/Applications/MacPulse.app"
 APP_VERSION="$(tr -d '[:space:]' < VERSION)"
-BUILD_NUMBER=13
+BUILD_NUMBER=14
 if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "VERSION 须为 x.y.z 格式，当前为: $APP_VERSION" >&2
     exit 2

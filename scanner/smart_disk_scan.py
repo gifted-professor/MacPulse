@@ -82,7 +82,7 @@ HOME = Path.home()
 HOME_STR = str(HOME)
 CACHE_DIR = HOME / ".cache" / "macpulse"
 DEFAULT_GATEWAY_URL = os.environ.get("MACPULSE_GEMINI_URL", "http://127.0.0.1:18860")
-DEFAULT_MODEL = "agy/gemini-4-hydrogen"
+DEFAULT_MODEL = "rules-only"
 OPT_IN_MODELS = {"codex/gpt-6.3-astra": "GPT-6.3 Astra", "claude/claude-opus-5-5": "Claude Opus 5.5"}
 # Wall-clock caps for all model calls of one scan or one question, every transport included.
 SCAN_AI_BUDGET_SEC = 150.0
@@ -3258,7 +3258,7 @@ def main() -> int:
     p_scan = sub.add_parser("scan")
     p_scan.add_argument("--volume", default="/")
     p_scan.add_argument("--drill", default=None)
-    p_scan.add_argument("--model", default=DEFAULT_MODEL)
+    p_scan.add_argument("--model", default=DEFAULT_MODEL, help="默认 rules-only，仅使用本机规则")
     p_scan.add_argument("--limit", type=int, default=28)
     p_scan.add_argument("--min-mb", type=float, default=150.0)
     p_scan.add_argument("--stream-progress", action="store_true")
@@ -3269,7 +3269,7 @@ def main() -> int:
     p_ask.add_argument("--question", default=None,
                        help='omit to read {"snapshot": {...}, "question": "..."} from --scan-file -')
     p_ask.add_argument("--scan-file", default=None)
-    p_ask.add_argument("--model", default=DEFAULT_MODEL)
+    p_ask.add_argument("--model", default=DEFAULT_MODEL, help="在线提问需显式选择模型")
     p_ask.add_argument("--stream-progress", action="store_true")
 
     p_rep = sub.add_parser("report")

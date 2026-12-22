@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MacPulse v4.0 Fleet CLI — ultra-fast local & Tailscale Keep-Alive + ETag client.
+"""MacPulse Fleet CLI — ultra-fast local & Tailscale Keep-Alive + ETag client.
 
 Features:
   - Direct HTTP/1.1 Keep-Alive connection pool (bypasses system/Clash proxies).
@@ -583,7 +583,7 @@ def render(client: FleetClient, args: argparse.Namespace) -> str:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="MacPulse v4.0 local & Tailscale fleet client")
+    ap = argparse.ArgumentParser(description="MacPulse local & Tailscale fleet client")
     ap.add_argument("--host", default="127.0.0.1", help="Target MacPulse host/Tailscale IP (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Port (default: {DEFAULT_PORT})")
     ap.add_argument("--token", default=os.environ.get("MACPULSE_API_TOKEN"), help="Optional bearer token, sent only to this Mac and 100.64.0.0/10")

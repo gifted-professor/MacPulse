@@ -156,6 +156,14 @@ int main(void) {
         [defaults setVolatileDomain:@{} forName:NSArgumentDomain];
         MPSettings *fresh = [MPSettings new];
         require(fresh.enableSystemAlerts, "alerts default on");
+        require(!fresh.showAIQuota && !fresh.showVpsTraffic, "account and VPS access require opt-in");
+        require(!fresh.enableLocalAPI && !fresh.enableTailscaleAPI, "HTTP listeners require opt-in");
+        [defaults setVolatileDomain:@{@"showAIQuota": @YES, @"showVpsTraffic": @YES,
+                                     @"enableLocalAPI": @YES, @"enableTailscaleAPI": @YES} forName:NSArgumentDomain];
+        MPSettings *optedIn = [MPSettings new];
+        require(optedIn.showAIQuota && optedIn.showVpsTraffic &&
+                optedIn.enableLocalAPI && optedIn.enableTailscaleAPI, "keep explicit preferences");
+        [defaults setVolatileDomain:@{} forName:NSArgumentDomain];
         MemoryDefaults *memory = [MemoryDefaults new];
         [fresh setValue:memory forKey:@"defaults"];
         __block NSString *changed = nil;

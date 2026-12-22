@@ -724,7 +724,7 @@ int main(void) {
         assert(st == 200 && etag1.length > 0);
         NSDictionary *hd = [NSJSONSerialization JSONObjectWithData:body1 options:0 error:NULL];
 #ifndef MP_APP_VERSION
-#define MP_APP_VERSION "5.0.0"
+#define MP_APP_VERSION "5.0.1"
 #endif
         BOOL healthOK = [hd[@"ok"] boolValue] && [hd[@"port"] integerValue] == port &&
                         [hd[@"version"] isEqual:@MP_APP_VERSION];

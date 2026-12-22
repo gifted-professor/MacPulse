@@ -63,14 +63,15 @@ static void choose(NSPopUpButton *popup, NSString *title) {
 }
 
 static void testModels(void) {
-    NSArray *titles = @[@"Gemini 4 Hydrogen (推荐)", @"Gemini 4 Neon (深度)", @"Gemini 4 Carbon (旗舰)",
+    NSArray *titles = @[@"Gemini 4 Hydrogen (在线)", @"Gemini 4 Neon (深度)", @"Gemini 4 Carbon (旗舰)",
                         @"离线规则模式", @"Codex · GPT-6.3-Astra", @"Claude Code · 无持久化"];
     NSArray *models = @[@"agy/gemini-4-hydrogen", @"agy/gemini-4-neon", @"agy/gemini-4-carbon",
                         @"rules-only", @"codex/gpt-6.3-astra", @"claude/claude-opus-5-5"];
     defaults = [MemoryDefaults new];
     FixtureController *c = [[FixtureController alloc] initWithInitialVolume:@"/"];
     NSPopUpButton *popup = [c valueForKey:@"modelPopup"];
-    assert([popup.itemTitles isEqual:titles] && popup.indexOfSelectedItem == 0);
+    NSInteger offline = (NSInteger)[models indexOfObject:@"rules-only"];
+    assert([popup.itemTitles isEqual:titles] && popup.indexOfSelectedItem == offline);
     assert([[c selectedModelId] isEqual:MP_DISK_SCAN_MODEL_DEFAULT] && !defaults.writes);
     for (NSUInteger i = 0; i < titles.count; ++i) {
         choose(popup, titles[i]);
@@ -83,8 +84,8 @@ static void testModels(void) {
     for (id stale in @[@"gemini-3.5-flash-lite", @"", @7]) {
         defaults.saved = stale;
         FixtureController *next = [[FixtureController alloc] initWithInitialVolume:@"/"];
-        assert([[next selectedModelId] isEqual:@"agy/gemini-4-hydrogen"] && [defaults.saved isEqual:stale]);
-        assert([[next valueForKey:@"modelPopup"] indexOfSelectedItem] == 0);
+        assert([[next selectedModelId] isEqual:@"rules-only"] && [defaults.saved isEqual:stale]);
+        assert([[next valueForKey:@"modelPopup"] indexOfSelectedItem] == offline);
         [next.window close];
     }
     assert(defaults.writes == titles.count);

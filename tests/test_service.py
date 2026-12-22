@@ -173,7 +173,12 @@ class ServiceTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
             try:
-                run = self.service("stopped", "status", probe_port=server.server_port)
+                disabled = self.service("stopped", "status", probe_port=server.server_port)
+                self.assertEqual(disabled.returncode, 0, disabled.stderr)
+                self.assertIn("本地 API 已关闭", disabled.stdout)
+                self.assertEqual(requests, [])
+                run = self.service("stopped", "status", probe_port=server.server_port,
+                                   extra_env={"enable_local_api": "1"})
             finally:
                 server.shutdown()
                 thread.join(timeout=3)

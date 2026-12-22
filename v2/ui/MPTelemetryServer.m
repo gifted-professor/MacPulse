@@ -28,7 +28,7 @@ static inline int64_t mp_srv_now_sec(void) { return (int64_t)time(NULL); }
 
 /* The build passes -DMP_APP_VERSION="x.y.z"; a plain test binary has neither it nor a bundle. */
 #ifndef MP_APP_VERSION
-#define MP_APP_VERSION "5.0.0"
+#define MP_APP_VERSION "5.0.1"
 #endif
 
 static NSString *mp_srv_version(void) {

@@ -549,6 +549,13 @@ def _fts_query_terms(query: str, path: str | None = None) -> list[str]:
             safe.append(escaped)
         if len(safe) >= 16:
             break
+    # FTS splits full paths on punctuation. A leaf like tmp_ablation_exp_04
+    # under /tmp_work would otherwise match every sibling through "tmp".
+    # Keep explicit single-term searches and genuinely repeated names.
+    if path and len(safe) > 1:
+        parent = os.path.dirname(os.path.normpath(path))
+        ancestors = {part.casefold() for part in _WORD_RE.findall(unicodedata.normalize("NFC", parent))}
+        return [t for t in safe if t not in ancestors] or safe
     return safe
 
 

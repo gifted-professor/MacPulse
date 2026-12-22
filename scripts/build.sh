@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ "${1:-}" != "--legacy-v1" ]]; then
     cat >&2 <<'EOF'
 错误：scripts/build.sh 是已归档的 MacPulse v1 SwiftUI 构建脚本，默认禁止执行以免清空 build/ 或将 /Applications/MacPulse.app 降级回 v1.0.0。
-请改用 v4 构建与安装入口：
+请改用当前构建与安装入口：
   仅构建：        bash v2/scripts/build_v2.sh
   构建并安装启动：bash service/macpulse-service.sh build-install
 如确需编译历史 v1 基线，请显式传入 --legacy-v1（仅输出到 build/legacy-v1/，不触碰 /Applications/MacPulse.app）。

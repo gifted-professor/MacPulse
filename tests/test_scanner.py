@@ -70,6 +70,17 @@ class Local(unittest.TestCase):
 class OfflineBlackboxes(Local):
     GB = 1_000_000_000
 
+    def test_cli_requires_explicit_online_model(self):
+        for args in ([], ["scan"], ["scan", "--volume", str(self.data)]):
+            with self.subTest(args=args), patch.object(sys, "argv", ["scan.py", *args]), \
+                    patch.object(sys, "stdout", io.StringIO()), patch.object(scan, "run_scan", return_value={}) as run:
+                self.assertEqual(scan.main(), 0)
+                self.assertEqual(run.call_args.kwargs["model"], "rules-only")
+        with patch.object(sys, "argv", ["scan.py", "ask", "--question", "test"]), \
+                patch.object(sys, "stdout", io.StringIO()) as out:
+            self.assertEqual(scan.main(), 1)
+            self.assertIn("本地模式", json.loads(out.getvalue())["error"])
+
     def scan_with(self, sizes, drill=None, partial=()):
         rows = []
         for name, size in sizes.items():

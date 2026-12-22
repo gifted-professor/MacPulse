@@ -1252,7 +1252,7 @@ def cmd_apply_fix(fix_id: str, target_volume: str) -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="MacPulse v4.0 Safe Executor")
+    parser = argparse.ArgumentParser(description="MacPulse Safe Executor")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_check = sub.add_parser("preflight-trash")

@@ -63,7 +63,7 @@ def server_version():
                     return value
         except (OSError, ValueError):
             continue
-    return "5.0.0"
+    return "5.0.1"
 
 
 class Denied(ValueError):

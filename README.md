@@ -1,8 +1,42 @@
-# MacPulse v5.0.0 · macOS 系统监控与磁盘分析
+# MacPulse v5.0.1 · macOS 系统监控与磁盘分析
 
-MacPulse 用 C11 采集系统指标，桌面组件与菜单栏用 Objective-C、AppKit 和 CoreAnimation 显示负载、容量和 AI 额度。磁盘工作台先在本机核对占用、依赖和项目用途，再按授权关联会话或调用模型。文件操作始终由本机规则限定，逐项经用户确认。
+**[下载 Apple 芯片 Mac 试用版（ZIP）](https://github.com/gifted-professor/MacPulse/releases/download/v5.0.1-beta.1/MacPulse-5.0.1-arm64.zip)** · [版本说明和 SHA-256 校验值](https://github.com/gifted-professor/MacPulse/releases/tag/v5.0.1-beta.1) · [从源码运行](#从源码运行)
 
-**第一次排查磁盘**，在「存储空间」选择本机规则（`rules-only`），先看「空间大纲」的用途和反证，再到「治理与外移」核对增长、缓存和外部提案。需要参考近期工作时，从「调研」分别开启所需权限。外部客户端见[本机 stdio MCP v2](#本机-stdio-mcp-v2)。
+在桌面或菜单栏看 CPU、内存、GPU、磁盘和网速。点开 CPU 或内存卡片可以查看占用高的进程，点「AI 扫盘」可以查找占空间的文件。基础监控无需登录账号、安装 Python 或授予完全磁盘访问权限。
+
+<img src="docs/widget.png" width="320" alt="MacPulse 桌面组件，使用模拟数据展示系统负载、存储空间与网速">
+
+*真实组件界面，图中为模拟数据。*
+
+## 第一次试用
+
+**适用于 Apple 芯片 Mac，最低系统版本为 macOS 13。** 下载 `MacPulse-5.0.1-arm64.zip`，解压后把 `MacPulse.app` 拖到「应用程序」，双击打开。这个试用包不支持 Intel Mac。
+
+试用包使用临时签名，未经 Apple 公证。首次打开时，macOS 可能提示无法验证开发者。只在确认来源和文件完整性后，参考 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。如果提示文件损坏或存在恶意软件，请停止安装。
+
+1. **找到组件**。MacPulse 不显示在程序坞。点屏幕顶部菜单栏的 CPU 和内存数字可以展开面板。看不到桌面组件时，右键点菜单栏数字，选「显示桌面小组件」或「重置小组件位置」。
+2. **试试精简模式**。右键点菜单栏数字，选「切换为精简模式」。想让它留在其他窗口后面，选「贴在桌面」。
+3. **查磁盘占用**。点「存储空间」旁的「AI 扫盘」，确认选中「离线规则模式」，再点「开始扫盘」。第一次先看「空间大纲」即可。扫描不会自动清理文件，缺少读取权限时结果可能不完整。扫盘需 Python 3.9+，可在终端运行 `xcode-select --install` 安装命令行工具。
+4. **退出或移除**。若开启过「开机自动启动」，先把它关闭。右键点菜单栏数字，选「退出 MacPulse」，再把应用移到废纸篓。设置、扫描缓存和回迁台账会留在本机，详见[运行文件分布](#本机服务与运行文件分布)。有待回迁的文件时请保留台账。
+
+### 从源码运行
+
+需要 Git、Xcode 命令行工具（建议使用含 macOS 14.2 或更新 SDK 的版本）和 Python 3.9+。下面的命令只在仓库内构建并打开应用，不替换「应用程序」里的版本，不注册开机启动。若已有 MacPulse 在运行，请先退出。
+
+```bash
+git clone https://github.com/gifted-professor/MacPulse.git
+cd MacPulse
+MACPULSE_SIGN_ID=- bash v2/scripts/build_v2.sh && open build/v2/MacPulse.app
+```
+
+在 Apple 芯片 Mac 上运行 [`bash scripts/package-trial.sh`](scripts/package-trial.sh) 可在 `build/` 下生成临时签名 ZIP 和校验文件。脚本会解包核对文件清单、架构和签名，不会安装或上传应用。
+
+### 默认行为与可选功能
+
+- 新用户的扫盘和命令行扫描默认使用本机规则。选择在线模型可能发送扫描条目的路径、用途和大小等信息，并消耗模型额度。工作台会记住上次选择。会话调研需[另外授权](#v5-调研授权与-ai-建议审核)。
+- 「显示 AI 额度」和「显示 VPS 流量」默认关闭。点齿轮可以按需开启。开启 AI 额度后会读取本机登录信息并查询已配置的服务。点击任一 AI 展示项也会开启查询，单项开关仅控制显示。
+- 本机和 Tailscale HTTP 接口默认关闭。仅靠桌面组件、菜单栏或本机 MCP 就能查看指标。升级时保留已有的显式偏好，过去依赖旧默认值的用户需[手动重新启用](#构建安装与服务管理)。
+- 遇到问题可[提交反馈](https://github.com/gifted-professor/MacPulse/issues)，附上 macOS 版本、芯片类型和复现步骤。公开截图前请遮住账号、路径和设备名，切勿上传登录文件或完整扫描报告。
 
 ## v4.3–v5.0 架构演进
 
@@ -309,7 +343,7 @@ python3 -B "$APP/Contents/Resources/scanner/smart_disk_scan.py" scan --volume / 
 - [v2/core/](v2/core/)：纯 C11 零分配遥测内核 (`mp_core.h` / `mp_core.c`)
 - [v2/ui/](v2/ui/)：纯 Objective-C AppKit + CoreAnimation 界面（含 `MPSettings` / `MPGauges` / `MPQuotaMonitor` / `MPCodexAccountManager` / `MPDiskScanWindowController` / `MPDashboardView` / `MPWidgetController` / `MPProcInspector` / `MPNetVolumes` / `MPAlertManager` / `MPGracefulQuit` / `main.m`）
 - [scanner/smart_disk_scan.py](scanner/smart_disk_scan.py) 负责扫描、下钻、问答和报告，提供 `context-status`、`context-consent`、`context-purge` 和 `memory` 入口。授权、索引、用户标记和执行权限分开处理。
-- [VERSION](VERSION) 是应用版本来源。构建时写入 `Info.plist` 和 `MP_APP_VERSION` 编译宏，同时复制到 `Contents/Resources/VERSION` 供 MCP 读取。v5.0.0 对应 `CFBundleVersion=13`。
+- [VERSION](VERSION) 是应用版本来源。构建时写入 `Info.plist` 和 `MP_APP_VERSION` 编译宏，同时复制到 `Contents/Resources/VERSION` 供 MCP 读取。v5.0.1 对应 `CFBundleVersion=14`。
 - [v2/scripts/build_v2.sh](v2/scripts/build_v2.sh)：增量编译、打包、签名与原子安装脚本（`-O3 -flto`）。删除范围仅限构建目录内应用包的 `Helpers`、`Frameworks`、`Resources/scanner`，以及安装时的临时交换目录。
 - [scripts/check.sh](scripts/check.sh)：完整回归测试，构建产物写入独立的临时目录，不覆盖 `build/v2`
 - [service/](service/)：本机服务定义与运维脚本（`com.giftedprofessor.macpulse.plist` + `macpulse-service.sh`）
@@ -325,13 +359,13 @@ MacPulse 内置 **零反代 GPT / Codex OAuth 切号**，以及对所有外部�
 - **纯 OAuth 直连切号**：点击「AI 额度」卡片中的 `Codex` 行可展开内联切号抽屉（或右键菜单栏/桌面组件打开「GPT OAuth 切号」子菜单）。切号仅原子替换 `~/.codex/auth.json`（`0600`），不修改 `~/.codex/config.toml`，不走反代；切号后立即向新账号刷新 Codex 额度。
 - **双模自动适配**：
   - 本机已安装 `magpie` 时，通过 `MAGPIE_NO_KEYCHAIN=1 magpie accounts ...` 与 Magpie 共用账号库与锁，避免轮换 `refresh_token` 互顶。
-  - 其他 Mac 未安装 `magpie` 时，自动启用原生账号池（`~/.config/macpulse/codex_accounts.json`，`0600`），切号前回存可能轮换的 `refresh_token`，并通过独立临时 `CODEX_HOME` 调用官方 `codex login` 登录新号。
+  - 未安装 `magpie` 时，启动或刷新列表不会把当前登录凭据自动加入原生账号池。主动添加账号或切号时，凭据会以明文保存在本机 `~/.config/macpulse/codex_accounts.json`（权限 `0600`）。添加使用临时 `CODEX_HOME` 调用 `codex login`，切换前回存当前账号的最新凭据。请勿分享此文件。
 - **未配置自动隐藏与按池自定义展示（新机开箱干净）**：
   - **AI 额度卡片**：仅显示本机已登录或已安装的池（Claude / Codex / AGY），未登录/未安装的池不占位；四池均未配置时整张卡片自动隐藏。可在设置抽屉的「AI 展示项」按需单独开关 `Claude`、`Codex`、`Gemini`、`AGY 3P`（持久化于偏好 `aiQuotaPoolMask`），卡片与精简条自动伸缩高度。
   - **VPS 流量卡片**：无节点配置/缓存/远程 URL 时自动隐藏，不显示空白占位或报错。
-  - **右键菜单**：未安装 `codex`/`magpie` 且无已存账号时隐藏「GPT OAuth 切号」子菜单；未安装 `SessionMesh`（无 `~/.local/session-mesh-compute/` 策略/状态文件）时隐藏「算力共享」菜单。
+  - **右键菜单**在启用 AI 额度且存在 Codex 登录、账号库或相关 CLI 时显示「GPT OAuth 切号」。缺少 `~/.local/session-mesh-compute/` 下的策略和状态文件时隐藏「算力共享」。
 
-### 新 Mac 一键部署
+### 从源码安装并启动
 
 ```bash
 git clone https://github.com/gifted-professor/MacPulse.git
@@ -341,7 +375,7 @@ bash service/macpulse-service.sh build-install
 bash service/macpulse-service.sh install-agent --bootstrap
 ```
 
-新 Mac 编译启动后，系统监控、硬件条和本地规则扫盘即可直接运行；后续按需登录 `claude` / `codex` / `agy`、配置 `~/.config/studio-ip/vps_quota_config.json`（或通过 Tailscale 指向主机的 `vpsQuotaURL`），对应卡片与菜单会自动出现。
+新 Mac 编译启动后，系统监控、硬件条和本地规则扫盘即可直接运行；后续可在设置里开启对应卡片，按需登录 `claude` / `codex` / `agy`、配置 `~/.config/studio-ip/vps_quota_config.json`（或通过 Tailscale 指向主机的 `vpsQuotaURL`），对应卡片与菜单会自动出现。
 
 ## 本机服务与运行文件分布
 | 角色 | 路径 | 说明 |
@@ -350,7 +384,7 @@ bash service/macpulse-service.sh install-agent --bootstrap
 | 构建产物 | `build/v2/MacPulse.app` | 默认输出位置，可用 `MACPULSE_BUILD_DIR` 改为其他目录 |
 | 开机自启 LaunchAgent | `~/Library/LaunchAgents/com.giftedprofessor.macpulse.plist` | 与仓库 `service/com.giftedprofessor.macpulse.plist` 同源；保持实体文件落在系统盘避免外接盘挂载竞态 |
 | 用户偏好设置 | `~/Library/Preferences/com.giftedprofessor.macpulse.plist` | `defaults read com.giftedprofessor.macpulse` |
-| AI 额度无密缓存 | `~/.cache/macpulse/macpulse_quota_cache.json` | 仅存纯数值摘要（`0600` 权限，零 Token），并共享读写 `~/.claude/codex_rate_limits.json`。首次启动时从旧位置 `~/.claude/macpulse_quota_cache.json` 迁移 |
+| AI 额度无密缓存 | `~/.cache/macpulse/macpulse_quota_cache.json` | 仅存纯数值摘要（`0600` 权限，零 Token），并共享读写 `~/.claude/codex_rate_limits.json`。首次开启额度监控时从旧位置 `~/.claude/macpulse_quota_cache.json` 迁移 |
 | 扫盘缓存与搬移台账 | `~/.cache/macpulse/` | 本地扫描快照和 `offload_ledger.json`。文件中包含项目路径 |
 | 用户确认的标记 | `~/.config/macpulse/user_context_memory.json` | 保留、待归档、确认废弃，可撤销 |
 | 调研授权 | `~/.config/macpulse/context_consent.json` | 四项权限、来源、排除路径与保留天数 |
@@ -363,11 +397,11 @@ bash service/macpulse-service.sh install-agent --bootstrap
 
 ## 构建、安装与服务管理
 
-需要 macOS 13 或更新版本、Xcode 命令行工具和 Python 3.9 或更新版本。完整回归另需可由 `python3.14` 或 `python3` 找到的 Python 3.14，以及系统 `/usr/bin/python3` 3.9。在线模型需要配置对应网关或 CLI。处理文件前请核对实际路径和目标卷。
+从源码构建需要 macOS 13 或更新版本、Xcode 命令行工具和 Python 3.9 或更新版本。完整回归另需可由 `python3.14` 或 `python3` 找到的 Python 3.14，以及系统 `/usr/bin/python3` 3.9。在线模型需要配置对应网关或 CLI。处理文件前请核对实际路径和目标卷。
 
 VPS 流量卡片的命令行后备脚本没有内置路径，依次读取环境变量 `MACPULSE_VPS_SCRIPT`、偏好设置 `vpsScriptPath` 和 `safety_policy.json` 中的 `vps_script`，并兼容旧键 `vpsQuotaScriptPath`。未配置或脚本不存在时不报错，有缓存则显示为旧数据。
 
-仓库中的 LaunchAgent plist 是模板，安装脚本会将日志路径展开为当前用户的绝对路径。默认 HTTP Hub 端口为 `18791`。
+仓库中的 LaunchAgent plist 是模板，安装脚本会将日志路径展开为当前用户的绝对路径。启用 HTTP 接口时默认使用端口 `18791`。本机客户端如需访问，可先退出应用，在终端运行 `defaults write com.giftedprofessor.macpulse enableLocalAPI -bool true`，再重新打开。将 `true` 改为 `false` 可关闭。Tailscale 接口由独立偏好 `enableTailscaleAPI` 控制。健康检查 `/health` 无需令牌。未设置 `apiToken` 时，能访问监听地址的设备或本机进程也可读取监控数据。请先配置访问控制再决定是否开放。
 
 在应用内关闭「开机自动启动」会删除 `~/Library/LaunchAgents` 中的 plist，随后的处理取决于当前实例由谁启动：
 
@@ -396,9 +430,9 @@ bash service/macpulse-service.sh install-agent --bootstrap
 # 4. 命令行独立运行 Gemini AI 智能扫盘（使用应用包内入口；同样可在 MacPulse「存储空间」点 ✦ AI 扫盘）
 APP="/Applications/MacPulse.app"  # 仅构建未安装时改为 "$PWD/build/v2/MacPulse.app"
 python3 -B "$APP/Contents/Resources/scanner/smart_disk_scan.py" scan --volume / --model agy/gemini-4-hydrogen --md-out "$HOME/.cache/macpulse/macpulse_scan.md"
-python3 -B "$APP/Contents/Resources/scanner/smart_disk_scan.py" ask --question "桌面录屏和 AE 缓存怎么处理最稳？"
+python3 -B "$APP/Contents/Resources/scanner/smart_disk_scan.py" ask --model agy/gemini-4-hydrogen --question "桌面录屏和 AE 缓存怎么处理最稳？"
 
-# 5. 查询本机或 Tailscale 车队实时遥测与四池额度
+# 5. 查询已启用 HTTP 接口的本机或 Tailscale 设备
 python3 -B scripts/macpulse-fleet.py --local --fleet
 ```
 

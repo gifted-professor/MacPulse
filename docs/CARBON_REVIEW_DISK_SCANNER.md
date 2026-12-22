@@ -18,7 +18,7 @@
 4. **「移入废纸篓」制造“清完 0 释放”灾难**
    本机仅剩 **61.6 GB**，用户把 **64.1 GB** 桌面录屏或 **49.4 GB** AE 缓存点「移入废纸篓」，本质只是同卷 `rename()` 到 `~/.Trash`，**APFS 物理可用块一字节都不会增加**（若触发快照还会双重锁死）。用户操作完看剩余空间纹丝不动，体验直接崩盘。
 5. **治标不治本，完全无视外接盘拓扑**
-   实机已挂载 `/Volumes/AE_Cache (剩120G)`、`/Volumes/SN580X (剩155G)`、`/Volumes/GPFS (剩248G)`，v2.2 却建议把 `age=1d` 的 `~/Library/Caches/Adobe (49.4GB)` 删掉——用户明天打开 AE 渲染一天又塞满！同理，桌面 **71.9 GB** 录屏只有 `action=move_external` 空头标签，既无跨盘校验搬移，也没改掉系统录屏默认落盘桌面这一根因。
+   示例中已挂载 `/Volumes/RenderCache (剩120G)`、`/Volumes/ExternalSSD (剩155G)`、`/Volumes/ArchiveDisk (剩248G)`，v2.2 却建议把 `age=1d` 的 `~/Library/Caches/Adobe (49.4GB)` 删掉——用户明天打开 AE 渲染一天又塞满！同理，桌面 **71.9 GB** 录屏只有 `action=move_external` 空头标签，既无跨盘校验搬移，也没改掉系统录屏默认落盘桌面这一根因。
 6. **扫描与交互性能割裂，热数据判定失真**
    14.8s 的 Python 多进程 `scandir` 未缓存内存前缀树（Trie），下钻重跑开销极大；且仅凭目录 `mtime (age=0d)` 判定热数据极易误判（后台守护进程写一行日志即刷成 `0d`），缺少精准的 `lsof` 打开句柄与活跃进程交叉验证。
 
@@ -49,8 +49,8 @@
 | 治理维度 | 执行协议与代码级防呆设计 |
 | :--- | :--- |
 | **缓存与状态外科切片** | 废除整包锁死，建立 **App 容器三态模型**：① `State`（Auth/DB/Prefs 硬件级禁删）；② `Sub-Cache`（Electron `Cache/Code Cache/GPUCache`、Sparkle `Caches/com.lemon.lvpro` 更新残留、`/private/tmp` 非存活 PID 且 >24h 孤儿文件 → 允许**物理直删 `unlink` 立即腾空间**，执行前校验目标 App 未运行）；③ `Compact/CLI`（`CoreSimulator` 执行白名单参数化命令 `xcrun simctl delete unavailable`；`.codex/*.sqlite` 备份后执行 `sqlite3 VACUUM`；`tmutil thinlocalsnapshots / 20000000000 4` 瘦身快照）。 |
-| **外接盘无损搬移协议**<br>*(Atomic Offload)* | 针对 `录屏*.mov (71.9GB)`、`~/.slock/agents (19.9GB)`、`~/中台工作 (10GB)`：<br>1. **卷匹配**：纯视频/归档优先路由至 `GPFS (248G)` 或 `SN580X (155G)`；若需建软链回指（如 `.slock/agents`），**强制校验目标盘必须为 APFS/HFS+**（ExFAT 不支持 POSIX 权限与可靠软链，拦截软链模式）。<br>2. **四步事务**：预检目标盘余量(>1.1x)与 `lsof` 无写入锁 → `copyfile(COPYFILE_ALL)` 保留 xattr/元数据 → 流式 `xxh64` 双端哈希比对 → 100% 一致后写 `~/.macpulse/offload_ledger.json`（支持一键回迁），再 `unlink` 源文件（或原子 `rename` 切换 symlink）。 |
-| **根因配置诊断**<br>*(Root-Cause Doctor)* | 1. **AE 缓存重定向**：检测到 `Caches/Adobe` 49.4GB 且 `/Volumes/AE_Cache` 已挂载 → 扫描 `com.adobe.AfterEffects*.plist` 磁盘缓存键，生成一键改写配置（AE 关闭态）或精准跳转指引，彻底根治内盘爆满。<br>2. **系统录屏改道**：检测到 `~/Desktop/录屏*.mov` > 10GB → 一键执行 `defaults write com.apple.screencapture location /Volumes/SN580X/ScreenRecordings && killall SystemUIServer`。<br>3. **自更新垃圾拦截**：识别 Codex / 剪映 Sparkle 更新器堆积，附带定期清理策略。 |
+| **外接盘无损搬移协议**<br>*(Atomic Offload)* | 针对 `录屏*.mov (71.9GB)`、`~/.slock/agents (19.9GB)`、`~/中台工作 (10GB)`：<br>1. **卷匹配**：纯视频/归档优先路由至 `ArchiveDisk (248G)` 或 `ExternalSSD (155G)`；若需建软链回指（如 `.slock/agents`），**强制校验目标盘必须为 APFS/HFS+**（ExFAT 不支持 POSIX 权限与可靠软链，拦截软链模式）。<br>2. **四步事务**：预检目标盘余量(>1.1x)与 `lsof` 无写入锁 → `copyfile(COPYFILE_ALL)` 保留 xattr/元数据 → 流式 `xxh64` 双端哈希比对 → 100% 一致后写 `~/.macpulse/offload_ledger.json`（支持一键回迁），再 `unlink` 源文件（或原子 `rename` 切换 symlink）。 |
+| **根因配置诊断**<br>*(Root-Cause Doctor)* | 1. **AE 缓存重定向**：检测到 `Caches/Adobe` 49.4GB 且 `/Volumes/RenderCache` 已挂载 → 扫描 `com.adobe.AfterEffects*.plist` 磁盘缓存键，生成一键改写配置（AE 关闭态）或精准跳转指引，彻底根治内盘爆满。<br>2. **系统录屏改道**：检测到 `~/Desktop/录屏*.mov` > 10GB → 一键执行 `defaults write com.apple.screencapture location /Volumes/ExternalSSD/ScreenRecordings && killall SystemUIServer`。<br>3. **自更新垃圾拦截**：识别 Codex / 剪映 Sparkle 更新器堆积，附带定期清理策略。 |
 
 ---
 
@@ -64,9 +64,9 @@
    勾选任意项时，底部毛玻璃栏实时动态推演：
    `当前可用 61.6 GB` ➔ **`预计立即跃升至 248.5 GB`**（拆分为：`直删释放 +98.2 GB` | `无损搬至外接盘 +88.7 GB`），并显式将按钮分为 **「立即释放物理空间（直删/官方 CLI）」** 与 **「移入废纸篓（暂不腾出空间）」**。
 4. **外接盘智能路由坞（External Volume Pill Dock）**
-   界面右上角实时列出已挂载的 `GPFS (剩248G)`、`SN580X (剩155G)`、`AE_Cache (剩120G)` 容量环。所有 `move_external` 行自带推荐目标盘下拉菜单，点击「安全搬移」展示字节级拷贝+XXH64 校验双进度条。
+   界面右上角实时列出已挂载的 `ArchiveDisk (剩248G)`、`ExternalSSD (剩155G)`、`RenderCache (剩120G)` 容量环。所有 `move_external` 行自带推荐目标盘下拉菜单，点击「安全搬移」展示字节级拷贝+XXH64 校验双进度条。
 5. **内嵌式「治本处方条」（Root-Cause Action Banner）**
-   在 `Adobe 49.4GB` 与 `桌面录屏 71.9GB` 行内嵌高亮黄色处方胶囊：`[根因修复：已检测到 AE_Cache 盘，清理后将缓存路径迁至外接盘]`、`[一键将后续系统录屏改存至 SN580X]`，一次点击永不复发。
+   在 `Adobe 49.4GB` 与 `桌面录屏 71.9GB` 行内嵌高亮黄色处方胶囊：`[根因修复：已检测到 RenderCache 盘，清理后将缓存路径迁至外接盘]`、`[一键将后续系统录屏改存至 ExternalSSD]`，一次点击永不复发。
 
 ---
 
@@ -81,5 +81,5 @@
 ### 硬核验收标准（Definition of Done）
 - **对账精度**：`Σ(对账条所有分段)` 与 `diskutil apfs list` 容器总已用空间差值 **< 0.5 GB**（123 GB 黑洞 100% 归因透明）。
 - **Agent 穿透力**：无需人工点“深入透视”，自动在 **8s 内**（含扫描）拆开 `Claude (24.8G)`、`/private/tmp (8.7G)` 等黑盒，分离出可安全清理的子目录且 **100% 不丢失任何 App 登录态与聊天记录**。
-- **真实空间回收**：勾选 `safe` 清理 + `move_external` 搬移桌面 72GB 录屏至 `GPFS/SN580X` 执行完毕后，`df -h` / APFS 可用物理空间**当场净增 > 150 GB**，搬移文件 `xxh64` 校验 100% 一致且可一键回迁。
+- **真实空间回收**：勾选 `safe` 清理 + `move_external` 搬移桌面 72GB 录屏至 `ArchiveDisk/ExternalSSD` 执行完毕后，`df -h` / APFS 可用物理空间**当场净增 > 150 GB**，搬移文件 `xxh64` 校验 100% 一致且可一键回迁。
 

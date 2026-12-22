@@ -11,7 +11,7 @@
  *      2) Native fallback (when `magpie` is absent): private 0600 vault in
  *         ~/.config/macpulse/codex_accounts.json, official `codex login` in
  *         an isolated temporary CODEX_HOME for adding accounts, flock-guarded
- *         save-back of rotated refresh_tokens, atomic 0600 swap of
+ *         save-back of rotated refresh_tokens on explicit switches, atomic 0600 swap of
  *         ~/.codex/auth.json, and direct wham/usage quota queries.
  *
  * SECURITY: OAuth tokens never enter mp_codex_accounts_t, logs, SHM, HTTP
@@ -78,11 +78,12 @@ typedef struct {
 @property (atomic, copy, nullable) NSString *overrideCodexBinary;
 @property (atomic, assign) BOOL forceNativeBackend;
 
-/* Fast local read (~1 ms, zero subprocess): loads known accounts, cached quotas
- * and active identity from ~/.codex/auth.json off the main thread. */
+/* Read-only local load (zero subprocess). The active Codex identity is visible
+ * even if the user has never saved it in the native vault. */
 - (void)loadCachedAsync;
 
 /* Refreshes account list and live per-account quotas off the main thread.
+ * Native refresh caches quota metadata only for accounts already in the vault.
  * force=NO throttles to >= 60 s; force=YES throttles to >= 3 s. */
 - (void)refreshAccounts:(BOOL)force;
 

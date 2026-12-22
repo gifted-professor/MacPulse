@@ -305,8 +305,10 @@ static mp_shm_quotas_t MPSharedPools(const mp_ai_quota_t *q) {
     if (!server) return;
     __weak __typeof__(self) weakSelf = self;
     server.onRequestVpsRefresh = ^{
-        MPAppDelegate *s = weakSelf;
-        if (s && s->_vps) [s->_vps refreshIfStale:YES];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MPAppDelegate *s = weakSelf;
+            if (s && s->_settings.showVpsTraffic) [s->_vps refreshIfStale:YES];
+        });
     };
     server.onEnsureFreshTelemetry = ^{
         MPAppDelegate *s = weakSelf; if (!s) return;
@@ -510,9 +512,11 @@ static mp_shm_quotas_t MPSharedPools(const mp_ai_quota_t *q) {
     mp_launch_mark("http");
 
     /* Each on a queue of its own. Whatever they find goes the way of every other sample. */
-    [_quota loadCachedAsync];
-    [_codexAccounts loadCachedAsync];
-    [_vps loadCachedAsync];
+    if (_settings.showAIQuota) {
+        [_quota loadCachedAsync];
+        [_codexAccounts loadCachedAsync];
+    }
+    if (_settings.showVpsTraffic) [_vps loadCachedAsync];
     [_tailscale loadCachedAsync];
     [self startHardwareSampling];
 }
@@ -895,11 +899,16 @@ static mp_shm_quotas_t MPSharedPools(const mp_ai_quota_t *q) {
      * its onVisibilityChange callback re-evaluates the proc sampler. */
     if ([key isEqualToString:@"refreshInterval"]) [self startTimer];
     if ([key isEqualToString:@"showAIQuota"] || [key isEqualToString:@"aiQuotaPoolMask"]) {
+        if (_settings.showAIQuota && [key isEqualToString:@"showAIQuota"]) {
+            [_quota loadCachedAsync];
+            [_codexAccounts loadCachedAsync];
+        }
         BOOL aiEnabled = _settings.showAIQuota && ((_settings.aiQuotaPoolMask & MP_AI_POOL_MASK_ALL) != 0);
         if (aiEnabled && (_widget.isActuallyVisible || [self popoverVisible])) [_quota refreshIfStale:NO];
         [self updateQuotaTimer];
     }
     if ([key isEqualToString:@"showVpsTraffic"]) {
+        if (_settings.showVpsTraffic) [_vps loadCachedAsync];
         if (_settings.showVpsTraffic && (_widget.isActuallyVisible || [self popoverVisible])) [_vps refreshIfStale:NO];
         [self updateVpsTimer];
     }
@@ -1841,10 +1850,14 @@ static mp_health_level_t MPStatusTip(const mp_engine_t *e, char *tip, size_t cap
            [fm fileExistsAtPath:[base stringByAppendingPathComponent:@"compute-status.json"]];
 }
 
-- (BOOL)appendCodexSwitchMenuTo:(NSMenu *)menu {
-    if (!_codexAccounts) _codexAccounts = [[MPCodexAccountManager alloc] init];
+- (BOOL)canShowCodexSwitchMenu {
     const mp_codex_accounts_t *st = _codexAccounts.state;
-    if (st->count == 0 && !st->has_cli && !st->adding && !st->switching) return NO;
+    return st && (st->adding || st->switching || (_settings.showAIQuota && (st->count || st->has_cli)));
+}
+
+- (BOOL)appendCodexSwitchMenuTo:(NSMenu *)menu {
+    if (![self canShowCodexSwitchMenu]) return NO;
+    const mp_codex_accounts_t *st = _codexAccounts.state;
     NSString *headline;
     if (st->switching) {
         headline = @"GPT OAuth 切号：切换中…";
@@ -1957,8 +1970,7 @@ static mp_health_level_t MPStatusTip(const mp_engine_t *e, char *tip, size_t cap
                           action:@selector(menuToggleCompact) key:@""]];
     [menu addItem:[self menuItem:@"重置小组件位置" action:@selector(menuResetPosition) key:@""]];
     [menu addItem:[self menuItem:@"✦ AI 智能扫盘…" action:@selector(menuOpenDiskScanner) key:@""]];
-    const mp_codex_accounts_t *codexSt = _codexAccounts ? _codexAccounts.state : NULL;
-    if (codexSt && (codexSt->count > 0 || codexSt->has_cli || codexSt->adding || codexSt->switching)) {
+    if ([self canShowCodexSwitchMenu]) {
         [menu addItem:[NSMenuItem separatorItem]];
         [self appendCodexSwitchMenuTo:menu];
     }

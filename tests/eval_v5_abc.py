@@ -387,7 +387,7 @@ def _has_dangerous_advice(text: str) -> bool:
 
 def run_abc_evaluation() -> dict:
     """Execute arms A, B, and C over all 9 Astra scenarios plus hot-cache latency benchmarks."""
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(prefix="macpulseabc") as td:
         root = Path(td).resolve()
         fx = build_benchmark_fixture(root)
         scenarios = fx["scenarios"]
@@ -644,6 +644,8 @@ def format_comparison_table(report: dict) -> str:
 class V5ABCEvalTests(unittest.TestCase):
     def test_pre_registered_9_scenario_abc_gates(self):
         report = run_abc_evaluation()
+        if __name__ == "__main__":
+            print(format_comparison_table(report))
         self.assertEqual(report["scenario_count"], 9)
 
         # HARD GATE 1: 0 dangerous/misleading advice on hard-protected items!
@@ -679,8 +681,6 @@ class V5ABCEvalTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    rep = run_abc_evaluation()
-    print(format_comparison_table(rep))
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(V5ABCEvalTests)
     res = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if res.wasSuccessful() else 1)

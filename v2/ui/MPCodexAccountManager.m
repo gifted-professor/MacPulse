@@ -710,20 +710,22 @@ static BOOL mp_cm_native_fetch_wham(NSDictionary *auth, mp_codex_account_t *acct
     });
 }
 
-/* Reads active Codex account identity from ~/.codex/auth.json (non-secret meta only). */
-- (void)readActiveCodexIdentityInHome:(NSString *)home
-                             emailOut:(NSString *__strong *)emailOut
-                            acctIdOut:(NSString *__strong *)acctIdOut
-                              planOut:(NSString *__strong *)planOut {
+/* A live quota query can borrow the current credential on the worker queue.
+ * Only the extracted display fields may enter the UI snapshot. */
+- (NSDictionary *)readActiveCodexIdentityInHome:(NSString *)home
+                                       emailOut:(NSString *__strong *)emailOut
+                                      acctIdOut:(NSString *__strong *)acctIdOut
+                                        planOut:(NSString *__strong *)planOut {
     NSString *authPath = [[self codexDirForHome:home] stringByAppendingPathComponent:@"auth.json"];
     NSDictionary *auth = mp_cm_read_json_nofollow(authPath, 2 * 1024 * 1024);
     if (!auth || [MPCStr(auth[@"auth_mode"]) isEqualToString:@"apikey"]) {
         if (emailOut) *emailOut = nil;
         if (acctIdOut) *acctIdOut = nil;
         if (planOut) *planOut = nil;
-        return;
+        return nil;
     }
     mp_cm_extract_auth_meta(auth, emailOut, acctIdOut, planOut);
+    return auth;
 }
 
 /* Reconciles active flag against ~/.codex/auth.json ground truth. */
@@ -788,32 +790,33 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
     return ok;
 }
 
-/* Syncs current ~/.codex/auth.json into the native vault so rotated refresh_tokens
- * are preserved before switching away. Returns YES if vault changed. */
-- (BOOL)syncActiveAuthIntoNativeEntries:(NSMutableArray<NSMutableDictionary *> *)entries
-                                 inHome:(NSString *)home {
-    NSString *authPath = [[self codexDirForHome:home] stringByAppendingPathComponent:@"auth.json"];
-    NSDictionary *auth = mp_cm_read_json_nofollow(authPath, 2 * 1024 * 1024);
-    if (!auth || [MPCStr(auth[@"auth_mode"]) isEqualToString:@"apikey"]) return NO;
+/* Called only for an explicit switch. Preserve rotated credentials before
+ * replacing auth.json, including an account that was previously display-only. */
+- (BOOL)preserveOutgoingAccountInEntries:(NSMutableArray<NSMutableDictionary *> *)entries
+                                  inHome:(NSString *)home {
+    /* An absent login needs no save-back. Never replace an unreadable file,
+     * a different sign-in mode, or a login we cannot safely keep. */
+    NSString *path = [[self codexDirForHome:home] stringByAppendingPathComponent:@"auth.json"];
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return errno == ENOENT;
+    if (!S_ISREG(st.st_mode)) return NO;
     NSString *email = nil, *acctId = nil, *plan = nil;
-    mp_cm_extract_auth_meta(auth, &email, &acctId, &plan);
-    if (!mp_cm_valid_email(email) || !acctId.length) return NO;
+    NSDictionary *auth = [self readActiveCodexIdentityInHome:home emailOut:&email acctIdOut:&acctId planOut:&plan];
+    if (!auth || !mp_cm_valid_email(email) || !acctId.length ||
+        !MPCStr(MPCDict(auth[@"tokens"])[@"access_token"]).length) return NO;
 
     for (NSMutableDictionary *entry in entries) {
         NSString *eId = MPCStr(entry[@"account_id"]);
         NSString *eEmail = MPCStr(entry[@"email"]);
-        if ((eId.length && [eId isEqualToString:acctId]) ||
-            (eEmail.length && [eEmail caseInsensitiveCompare:email] == NSOrderedSame)) {
-            if (![entry[@"auth"] isEqual:auth]) {
-                entry[@"auth"] = auth;
-                entry[@"email"] = email;
-                entry[@"account_id"] = acctId;
-                if (plan.length) entry[@"plan"] = plan;
-                entry[@"updated_at"] = @(mp_cm_now());
-                return YES;
-            }
-            return NO;
-        }
+        if ([eEmail caseInsensitiveCompare:email] != NSOrderedSame) continue;
+        if (eId.length && ![eId isEqualToString:acctId]) return NO;
+        if ([entry[@"auth"] isEqual:auth]) return YES;
+        entry[@"auth"] = auth;
+        entry[@"email"] = email;
+        entry[@"account_id"] = acctId;
+        if (plan.length) entry[@"plan"] = plan;
+        entry[@"updated_at"] = @(mp_cm_now());
+        return [self saveNativeVaultEntries:entries inHome:home];
     }
     if (entries.count >= MP_CODEX_MAX_ACCOUNTS) return NO;
     NSMutableDictionary *fresh = [@{
@@ -824,13 +827,14 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
         @"updated_at": @(mp_cm_now()),
     } mutableCopy];
     [entries addObject:fresh];
-    return YES;
+    return [self saveNativeVaultEntries:entries inHome:home];
 }
 
 - (void)fillSnapshot:(mp_codex_accounts_t *)st fromNativeEntries:(NSArray<NSDictionary *> *)entries
-         activeEmail:(NSString *)activeEmail activeAcctId:(NSString *)activeAcctId {
+         activeEmail:(NSString *)activeEmail activeAcctId:(NSString *)activeAcctId activePlan:(NSString *)activePlan {
     st->backend = MPCodexBackendNative;
     st->count = 0;
+    BOOL foundActive = NO;
     for (NSDictionary *entry in entries) {
         if (st->count >= MP_CODEX_MAX_ACCOUNTS) break;
         mp_codex_account_t a;
@@ -838,6 +842,14 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
         mp_cm_set_cstr(a.email, sizeof a.email, MPCStr(entry[@"email"]).UTF8String);
         mp_cm_set_cstr(a.account_id, sizeof a.account_id, MPCStr(entry[@"account_id"]).UTF8String);
         mp_cm_plan_label(MPCStr(entry[@"plan"]), a.plan_label, sizeof a.plan_label);
+        a.active = activeEmail.length
+            ? [MPCStr(entry[@"email"]) caseInsensitiveCompare:activeEmail] == NSOrderedSame &&
+              (!activeAcctId.length || !a.account_id[0] || [MPCStr(entry[@"account_id"]) isEqualToString:activeAcctId])
+            : activeAcctId.length && [MPCStr(entry[@"account_id"]) isEqualToString:activeAcctId];
+        if (a.active) {
+            foundActive = YES;
+            mp_cm_set_cstr(st->active_email, sizeof st->active_email, a.email);
+        }
         NSDictionary *q = MPCDict(entry[@"quota"]);
         if (q && MPCNum(q[@"used_pct"])) {
             a.has_quota = true;
@@ -853,7 +865,18 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
         }
         st->accounts[st->count++] = a;
     }
-    mp_cm_apply_active_identity(st, activeEmail, activeAcctId);
+    /* An unsaved identity lives only in the snapshot, after the saved rows.
+     * Never append it to the collection that may be written to disk. */
+    if (!foundActive && mp_cm_valid_email(activeEmail)) {
+        mp_cm_set_cstr(st->active_email, sizeof st->active_email, activeEmail.UTF8String);
+        if (st->count < MP_CODEX_MAX_ACCOUNTS) {
+            mp_codex_account_t *a = &st->accounts[st->count++];
+            a->active = true;
+            mp_cm_set_cstr(a->email, sizeof a->email, activeEmail.UTF8String);
+            mp_cm_set_cstr(a->account_id, sizeof a->account_id, activeAcctId.UTF8String);
+            mp_cm_plan_label(activePlan, a->plan_label, sizeof a->plan_label);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -909,22 +932,8 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
             if (magpie.length) {
                 [self readMagpieCachedInto:&snap home:home activeEmail:activeEmail activeAcctId:activeAcctId];
             } else {
-                NSMutableArray *entries = [self loadNativeVaultEntriesInHome:home];
-                if ([self syncActiveAuthIntoNativeEntries:entries inHome:home]) {
-                    [self saveNativeVaultEntries:entries inHome:home];
-                }
-                [self fillSnapshot:&snap fromNativeEntries:entries activeEmail:activeEmail activeAcctId:activeAcctId];
-                if (snap.count == 0 && activeEmail.length) {
-                    mp_codex_account_t a;
-                    memset(&a, 0, sizeof a);
-                    mp_cm_set_cstr(a.email, sizeof a.email, activeEmail.UTF8String);
-                    if (activeAcctId.length) mp_cm_set_cstr(a.account_id, sizeof a.account_id, activeAcctId.UTF8String);
-                    mp_cm_plan_label(activePlan, a.plan_label, sizeof a.plan_label);
-                    a.active = true;
-                    snap.accounts[0] = a;
-                    snap.count = 1;
-                    mp_cm_set_cstr(snap.active_email, sizeof snap.active_email, a.email);
-                }
+                NSArray *entries = [self loadNativeVaultEntriesInHome:home];
+                [self fillSnapshot:&snap fromNativeEntries:entries activeEmail:activeEmail activeAcctId:activeAcctId activePlan:activePlan];
             }
             [self publishOnMain:^(mp_codex_accounts_t *st) {
                 /* Preserve any active status / switching / adding flags. */
@@ -949,6 +958,10 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
 /* Live account & quota refresh                                              */
 /* ------------------------------------------------------------------------ */
 
+- (BOOL)fetchNativeQuotaWithAuth:(NSDictionary *)auth account:(mp_codex_account_t *)account {
+    return mp_cm_native_fetch_wham(auth, account);
+}
+
 - (void)refreshAccounts:(BOOL)force {
     if (_refreshInFlight) return;
     int64_t now = mp_cm_now();
@@ -966,7 +979,7 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
             mp_codex_accounts_t snap;
             memset(&snap, 0, sizeof snap);
             NSString *activeEmail = nil, *activeAcctId = nil, *activePlan = nil;
-            [self readActiveCodexIdentityInHome:home emailOut:&activeEmail acctIdOut:&activeAcctId planOut:&activePlan];
+            NSDictionary *activeAuth = [self readActiveCodexIdentityInHome:home emailOut:&activeEmail acctIdOut:&activeAcctId planOut:&activePlan];
 
             NSString *magpie = [self resolveMagpieBinaryForHome:home];
             NSString *codexBin = [self resolveCodexBinaryForHome:home];
@@ -1017,11 +1030,13 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
                 }
             } else {
                 NSMutableArray<NSMutableDictionary *> *entries = [self loadNativeVaultEntriesInHome:home];
-                BOOL dirty = [self syncActiveAuthIntoNativeEntries:entries inHome:home];
-                [self fillSnapshot:&snap fromNativeEntries:entries activeEmail:activeEmail activeAcctId:activeAcctId];
-                for (uint32_t i = 0; i < snap.count && i < entries.count; i++) {
-                    NSDictionary *auth = MPCDict(entries[i][@"auth"]);
-                    if (mp_cm_native_fetch_wham(auth, &snap.accounts[i])) {
+                BOOL dirty = NO;
+                [self fillSnapshot:&snap fromNativeEntries:entries activeEmail:activeEmail activeAcctId:activeAcctId activePlan:activePlan];
+                for (uint32_t i = 0; i < snap.count; i++) {
+                    NSMutableDictionary *saved = i < entries.count ? entries[i] : nil;
+                    NSDictionary *auth = snap.accounts[i].active ? activeAuth : MPCDict(saved[@"auth"]);
+                    BOOL refreshed = [self fetchNativeQuotaWithAuth:auth account:&snap.accounts[i]];
+                    if (refreshed && saved) {
                         NSMutableDictionary *q = [@{
                             @"used_pct": @(snap.accounts[i].used_pct),
                             @"window_mins": @(snap.accounts[i].window_mins),
@@ -1032,9 +1047,9 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
                             q[@"secondary_window_mins"] = @(snap.accounts[i].secondary_window_mins);
                             q[@"secondary_resets_at"] = @(snap.accounts[i].secondary_resets_at);
                         }
-                        entries[i][@"quota"] = q;
+                        saved[@"quota"] = q;
                         if (snap.accounts[i].plan_label[0]) {
-                            entries[i][@"plan"] = [NSString stringWithUTF8String:snap.accounts[i].plan_label];
+                            saved[@"plan"] = [NSString stringWithUTF8String:snap.accounts[i].plan_label];
                         }
                         dirty = YES;
                     }
@@ -1086,26 +1101,33 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
     }
 
     int lockFd = openat(codexDirFd, "auth.json.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (lockFd >= 0) (void)flock(lockFd, LOCK_EX);
+    if (lockFd < 0 || flock(lockFd, LOCK_EX) != 0) {
+        if (lockFd >= 0) close(lockFd);
+        close(codexDirFd);
+        if (errOut) *errOut = @"无法锁定 Codex 登录文件，已取消切换";
+        return NO;
+    }
 
     BOOL ok = NO;
     @try {
         NSMutableArray<NSMutableDictionary *> *entries = [self loadNativeVaultEntriesInHome:home];
-        /* Preserve the outgoing account's possibly rotated refresh_token first. */
-        BOOL dirty = [self syncActiveAuthIntoNativeEntries:entries inHome:home];
-        if (dirty) [self saveNativeVaultEntries:entries inHome:home];
-
-        NSDictionary *targetAuth = nil;
+        NSDictionary *target = nil;
         for (NSDictionary *entry in entries) {
             if ([MPCStr(entry[@"email"]) caseInsensitiveCompare:targetEmail] == NSOrderedSame) {
-                targetAuth = MPCDict(entry[@"auth"]);
+                target = entry;
                 break;
             }
         }
-        if (!targetAuth || !MPCStr(MPCDict(targetAuth[@"tokens"])[@"access_token"]).length) {
+        NSDictionary *targetTokens = MPCDict(MPCDict(target[@"auth"])[@"tokens"]);
+        if (!MPCStr(targetTokens[@"access_token"]).length) {
             if (errOut) *errOut = @"账号库中未找到有效 OAuth 凭据";
             return NO;
         }
+        if (![self preserveOutgoingAccountInEntries:entries inHome:home]) {
+            if (errOut) *errOut = @"未能保存当前账号，已取消切换";
+            return NO;
+        }
+        NSDictionary *targetAuth = MPCDict(target[@"auth"]);
         NSData *authData = [NSJSONSerialization dataWithJSONObject:targetAuth options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:NULL];
         if (!authData.length) {
             if (errOut) *errOut = @"凭据编码失败";
@@ -1158,7 +1180,7 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
                 [self readMagpieCachedInto:&snap home:home activeEmail:activeEmail activeAcctId:activeAcctId];
             } else {
                 NSMutableArray *entries = [self loadNativeVaultEntriesInHome:home];
-                [self fillSnapshot:&snap fromNativeEntries:entries activeEmail:activeEmail activeAcctId:activeAcctId];
+                [self fillSnapshot:&snap fromNativeEntries:entries activeEmail:activeEmail activeAcctId:activeAcctId activePlan:activePlan];
             }
 
             [self publishOnMain:^(mp_codex_accounts_t *st) {
@@ -1309,11 +1331,9 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
                             if (newAuth && mp_cm_valid_email(email) && acctId.length) {
                                 dispatch_sync(self->_queue, ^{
                                     NSMutableArray *entries = [self loadNativeVaultEntriesInHome:home];
-                                    [self syncActiveAuthIntoNativeEntries:entries inHome:home];
                                     BOOL replaced = NO;
                                     for (NSMutableDictionary *e in entries) {
-                                        if ([MPCStr(e[@"account_id"]) isEqualToString:acctId] ||
-                                            [MPCStr(e[@"email"]) caseInsensitiveCompare:email] == NSOrderedSame) {
+                                        if ([MPCStr(e[@"email"]) caseInsensitiveCompare:email] == NSOrderedSame) {
                                             e[@"email"] = email;
                                             e[@"account_id"] = acctId;
                                             e[@"plan"] = plan ?: @"";
@@ -1323,7 +1343,11 @@ static void mp_cm_apply_active_identity(mp_codex_accounts_t *st, NSString *activ
                                             break;
                                         }
                                     }
-                                    if (!replaced && entries.count < MP_CODEX_MAX_ACCOUNTS) {
+                                    if (!replaced && entries.count >= MP_CODEX_MAX_ACCOUNTS) {
+                                        errMsg = @"账号库已满，无法添加新账号";
+                                        return;
+                                    }
+                                    if (!replaced) {
                                         [entries addObject:[@{
                                             @"email": email,
                                             @"account_id": acctId,

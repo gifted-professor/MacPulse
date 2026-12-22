@@ -111,11 +111,7 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
         NSString *themeRaw = [_defaults stringForKey:kKeyGlassTheme];
         _glassTheme = themeRaw ? MPThemeFromRaw(themeRaw) : MPGlassThemeMidnight;
 
-        if ([_defaults objectForKey:kKeyShowAIQuota] == nil) {
-            _showAIQuota = YES;
-        } else {
-            _showAIQuota = [_defaults boolForKey:kKeyShowAIQuota];
-        }
+        _showAIQuota = [_defaults boolForKey:kKeyShowAIQuota];
 
         if ([_defaults objectForKey:kKeyAIQuotaPoolMask] == nil) {
             _aiQuotaPoolMask = MP_AI_POOL_MASK_ALL;
@@ -124,14 +120,9 @@ static MPGlassTheme MPThemeFromRaw(NSString *raw) {
             _aiQuotaPoolMask = (NSUInteger)raw & MP_AI_POOL_MASK_ALL;
         }
 
-        if ([_defaults objectForKey:kKeyShowVpsTraffic] == nil) {
-            _showVpsTraffic = YES;
-        } else {
-            _showVpsTraffic = [_defaults boolForKey:kKeyShowVpsTraffic];
-        }
-
-        _enableLocalAPI = ([_defaults objectForKey:kKeyEnableLocalAPI] == nil) ? YES : [_defaults boolForKey:kKeyEnableLocalAPI];
-        _enableTailscaleAPI = ([_defaults objectForKey:kKeyEnableTailscaleAPI] == nil) ? YES : [_defaults boolForKey:kKeyEnableTailscaleAPI];
+        _showVpsTraffic = [_defaults boolForKey:kKeyShowVpsTraffic];
+        _enableLocalAPI = [_defaults boolForKey:kKeyEnableLocalAPI];
+        _enableTailscaleAPI = [_defaults boolForKey:kKeyEnableTailscaleAPI];
         _enableSystemAlerts = ([_defaults objectForKey:kKeyEnableSystemAlerts] == nil) ? YES : [_defaults boolForKey:kKeyEnableSystemAlerts];
     }
     return self;

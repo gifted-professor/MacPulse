@@ -32,7 +32,7 @@ typedef NS_ENUM(NSInteger, MPAlertAuthorization) {
 /* v4.3: scan model last chosen in the disk workspace. The workspace links without
  * MPSettings.m in its tests, so it stores the value itself under this key. */
 #define MP_DISK_SCAN_MODEL_KEY     @"diskScanModelId"
-#define MP_DISK_SCAN_MODEL_DEFAULT @"agy/gemini-4-hydrogen"
+#define MP_DISK_SCAN_MODEL_DEFAULT @"rules-only"
 
 extern NSNotificationName const MPSettingsDidChangeNotification;
 
@@ -47,15 +47,15 @@ extern NSNotificationName const MPSettingsDidChangeNotification;
 @property (nonatomic, assign) MPMenuBarStyle menuBarStyle;
 @property (nonatomic, assign) MPGlassTheme glassTheme;
 @property (nonatomic, assign) BOOL launchAtLogin;
-/* v2.1: show the live Claude / Codex quota card (UserDefaults "showAIQuota", default YES). */
+/* Account access and quota refresh are opt-in. */
 @property (nonatomic, assign) BOOL showAIQuota;
 /* Per-pool visibility bitmask (UserDefaults "aiQuotaPoolMask", default 0xF = all 4 pools):
  * bit 0 = Claude, bit 1 = Codex, bit 2 = AGY Gemini, bit 3 = AGY Claude/GPT. */
 #define MP_AI_POOL_MASK_ALL 0x0Fu
 @property (nonatomic, assign) NSUInteger aiQuotaPoolMask;
-/* v3.2: show the live VPS traffic & remaining quota card (UserDefaults "showVpsTraffic", default YES). */
+/* VPS polling is opt-in. */
 @property (nonatomic, assign) BOOL showVpsTraffic;
-/* v3.3: embedded local & Tailscale HTTP telemetry hub (default YES). */
+/* The local and Tailscale listeners each require explicit activation. */
 @property (nonatomic, assign) BOOL enableLocalAPI;
 @property (nonatomic, assign) BOOL enableTailscaleAPI;
 /* v4.1: system notifications for low space, paging, sustained load (default YES). */

@@ -1009,7 +1009,7 @@ NSString *MPScanMarkdown(NSDictionary *result) {
     _modelPopup.controlSize = NSControlSizeSmall;
     _modelPopup.font = SC_Font(11.0, NSFontWeightMedium);
     [_modelPopup addItemsWithTitles:@[
-        @"Gemini 4 Hydrogen (推荐)",
+        @"Gemini 4 Hydrogen (在线)",
         @"Gemini 4 Neon (深度)",
         @"Gemini 4 Carbon (旗舰)",
         @"离线规则模式",
@@ -1959,7 +1959,7 @@ static NSString *SCAppNames(NSArray<NSString *> *bundles) {
     [self.modelDefaults setObject:[self selectedModelId] forKey:MP_DISK_SCAN_MODEL_KEY];
 }
 
-/* A model that is no longer offered falls back to the recommended one. */
+/* An unknown or missing model must never opt a user into an online scan. */
 - (void)restoreModel {
     NSString *saved = [self.modelDefaults stringForKey:MP_DISK_SCAN_MODEL_KEY];
     NSUInteger i = saved ? [_modelIds indexOfObject:saved] : NSNotFound;
@@ -2177,7 +2177,9 @@ static NSString *SCAppNames(NSArray<NSString *> *bundles) {
     NSString *script = [self resolveScriptNamed:@"smart_disk_scan.py"];
     if (!py || !script) {
         _statusBar.hidden = NO; _progressBar.hidden = YES;
-        _statusLbl.stringValue = @"未找到 Python3 或 smart_disk_scan.py";
+        _statusLbl.stringValue = !py
+            ? @"扫盘需要 Python 3.9+。请在终端运行 xcode-select --install，安装完成后重试。"
+            : @"找不到扫盘脚本，请重新安装完整的 MacPulse.app。";
         [self layoutAll:_root.bounds.size];
         return;
     }
